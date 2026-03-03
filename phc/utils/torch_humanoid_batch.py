@@ -44,6 +44,7 @@ class Humanoid_Batch:
         self.class_defaults = self._parse_default_classes(tree.getroot())
         
         self.dof_axis = []
+        self.dof_names = []
         joints = sorted([j.attrib['name'] for j in tree.getroot().find("worldbody").findall('.//joint')])
         motors = sorted([m.attrib['name'] for m in tree.getroot().find("actuator").getchildren()])
         assert(len(motors) > 0, "No motors found in the mjcf file")
@@ -67,16 +68,19 @@ class Humanoid_Batch:
             for j in tree.getroot().find("worldbody").findall('.//joint')[1:]:
                 axis = self._get_joint_axis(j)
                 self.dof_axis.append([int(i) for i in axis.split(" ")])
+                self.dof_names.append(j.attrib['name'])
             self.has_freejoint = True
         elif not "type" in tree.getroot().find("worldbody").findall('.//joint')[0].attrib:
             for j in tree.getroot().find("worldbody").findall('.//joint'):
                 axis = self._get_joint_axis(j)
                 self.dof_axis.append([int(i) for i in axis.split(" ")])
+                self.dof_names.append(j.attrib['name'])
             self.has_freejoint = True
         else:
             for j in tree.getroot().find("worldbody").findall('.//joint')[6:]:
                 axis = self._get_joint_axis(j)
                 self.dof_axis.append([int(i) for i in axis.split(" ")])
+                self.dof_names.append(j.attrib['name'])
             self.has_freejoint = False
         
         self.dof_axis = torch.tensor(self.dof_axis)
