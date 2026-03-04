@@ -1,5 +1,5 @@
-# Install PyTorch separately via conda (see README_ZH.md):
-#   conda install pytorch torchvision torchaudio pytorch-cuda=12.1 -c pytorch -c nvidia
+# Install PyTorch separately before this file (see README.md §2):
+#   pip install torch torchvision
 mujoco
 numpy-stl
 numpy

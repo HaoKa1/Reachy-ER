@@ -41,20 +41,17 @@ conda create -n phc python=3.10
 conda activate phc
 ```
 
-安装 PyTorch（根据 GPU 架构选择 CUDA 版本，见下表）：
+安装 PyTorch（根据 GPU 和驱动选择 CUDA 版本）：
 
 ```bash
-conda install pytorch torchvision torchaudio pytorch-cuda=12.1 -c pytorch -c nvidia
+# 将 cuXXX 替换为下表对应版本
+For Linux x86 use:
+pip3 install torch torchvision
+
+For Linux Aarch64:
+pip3 install torch torchvision --index-url https://download.pytorch.org/whl/cu128
 ```
-
-| GPU 系列 | 最低 CUDA |
-|----------|----------|
-| RTX 20 系列 (Turing) | 10.0 |
-| RTX 30 系列 (Ampere) | 11.0 |
-| RTX 40 系列 / L20 (Ada Lovelace) | **11.8** |
-| RTX 50 系列 (Blackwell) | 12.x |
-
-确认驱动支持的最高 CUDA：`nvidia-smi`（右上角 `CUDA Version`）。
+安装选项见 [PyTorch 官网](https://pytorch.org/get-started/locally/)。
 
 安装其余依赖：
 
