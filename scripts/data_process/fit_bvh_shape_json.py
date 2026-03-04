@@ -7,8 +7,7 @@ optimizes only a global scale factor, and outputs JSON.
 Usage:
     python scripts/data_process/fit_bvh_shape_json.py \
         robot=unitree_g1_fitting \
-        bvh_file=data/bvh/example.bvh \
-        bvh_format=lafan1
+        bvh_file=data/bvh/example.bvh
 """
 
 import os
@@ -27,22 +26,6 @@ from phc.utils.bvh_utils import load_bvh_file
 import hydra
 from omegaconf import DictConfig
 
-
-def _pop_argv(name, default=None):
-    """Extract 'name=value' from sys.argv before Hydra sees it."""
-    for i, arg in enumerate(sys.argv):
-        if arg.startswith(f"{name}="):
-            sys.argv.pop(i)
-            return arg.split("=", 1)[1]
-    return default
-
-
-BVH_FILE = _pop_argv("bvh_file")
-BVH_FORMAT = _pop_argv("bvh_format", "auto")
-REF_FRAME = int(_pop_argv("ref_frame", "0"))
-TRAIN_ITERS = int(_pop_argv("train_iterations", "3000"))
-OUTPUT_PATH = _pop_argv("output")
-VIS = _pop_argv("vis", "false").lower() in ("true", "1", "yes")
 
 # --------------------------------------------------------------------- #
 #  SMPL joint name  -->  BVH joint name mapping
@@ -93,11 +76,12 @@ def extract_bvh_joints(bvh_frame: dict, bvh_joint_names: list) -> torch.Tensor:
 
 @hydra.main(version_base=None, config_path="../../phc/data/cfg", config_name="config")
 def main(cfg: DictConfig) -> None:
-    bvh_file = BVH_FILE
-    bvh_format = BVH_FORMAT
-    ref_frame_idx = REF_FRAME
-    train_iterations = TRAIN_ITERS
-    output_path = OUTPUT_PATH
+    bvh_file = cfg.bvh_file
+    bvh_format = cfg.bvh_format
+    ref_frame_idx = cfg.ref_frame
+    train_iterations = cfg.train_iterations
+    output_path = cfg.output
+    do_vis = cfg.vis
 
     if bvh_file is None:
         raise ValueError("bvh_file is required. Pass bvh_file=<path> on the command line.")
@@ -181,7 +165,7 @@ def main(cfg: DictConfig) -> None:
     # ----------------------------------------------------------------- #
     #  5. Optional visualisation
     # ----------------------------------------------------------------- #
-    if VIS:
+    if do_vis:
         from mpl_toolkits.mplot3d import Axes3D  # noqa: F401
         import matplotlib.pyplot as plt
 
@@ -212,8 +196,8 @@ def main(cfg: DictConfig) -> None:
     #  6. Save JSON
     # ----------------------------------------------------------------- #
     if output_path is None:
-        os.makedirs(f"data/{cfg.robot.humanoid_type}", exist_ok=True)
-        output_path = f"data/{cfg.robot.humanoid_type}/shape_optimized.json"
+        os.makedirs(f"output/{cfg.robot.humanoid_type}", exist_ok=True)
+        output_path = f"output/{cfg.robot.humanoid_type}/shape_optimized.json"
 
     out_dir = os.path.dirname(output_path)
     if out_dir:

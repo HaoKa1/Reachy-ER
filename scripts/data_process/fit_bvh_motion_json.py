@@ -9,8 +9,7 @@ Usage:
     python scripts/data_process/fit_bvh_motion_json.py \
         robot=unitree_g1_fitting \
         bvh_file=data/bvh/example.bvh \
-        bvh_format=lafan1 \
-        shape_json=data/g1/shape_optimized.json
+        shape_json=output/g1/shape_optimized.json
 """
 
 import os
@@ -31,22 +30,6 @@ from phc.utils.bvh_utils import load_bvh_file
 import hydra
 from omegaconf import DictConfig
 
-
-def _pop_argv(name, default=None):
-    """Extract 'name=value' from sys.argv before Hydra sees it."""
-    for i, arg in enumerate(sys.argv):
-        if arg.startswith(f"{name}="):
-            sys.argv.pop(i)
-            return arg.split("=", 1)[1]
-    return default
-
-
-BVH_FILE = _pop_argv("bvh_file")
-BVH_FORMAT = _pop_argv("bvh_format", "auto")
-SHAPE_JSON = _pop_argv("shape_json")
-MOTION_FPS = int(_pop_argv("motion_fps", "50"))
-FITTING_ITERS = int(_pop_argv("fitting_iterations", "500"))
-OUTPUT_PATH = _pop_argv("output")
 
 # --------------------------------------------------------------------- #
 #  SMPL joint name  -->  BVH joint name mapping
@@ -159,12 +142,12 @@ def extract_bvh_root_orientations(bvh_frames: list, root_name: str = "Hips") -> 
 
 @hydra.main(version_base=None, config_path="../../phc/data/cfg", config_name="config")
 def main(cfg: DictConfig) -> None:
-    bvh_file = BVH_FILE
-    bvh_format = BVH_FORMAT
-    shape_json_path = SHAPE_JSON
-    target_fps = MOTION_FPS
-    fitting_iterations = FITTING_ITERS
-    output_path = OUTPUT_PATH
+    bvh_file = cfg.bvh_file
+    bvh_format = cfg.bvh_format
+    shape_json_path = cfg.shape_json
+    target_fps = cfg.motion_fps
+    fitting_iterations = cfg.fitting_iterations
+    output_path = cfg.output
 
     if bvh_file is None:
         raise ValueError("bvh_file is required. Pass bvh_file=<path> on the command line.")
@@ -349,9 +332,9 @@ def main(cfg: DictConfig) -> None:
     #  9. Save JSON
     # ----------------------------------------------------------------- #
     if output_path is None:
-        os.makedirs(f"data/{cfg.robot.humanoid_type}/v1/singles", exist_ok=True)
+        os.makedirs(f"output/{cfg.robot.humanoid_type}/v1/singles", exist_ok=True)
         bvh_basename = os.path.splitext(os.path.basename(bvh_file))[0]
-        output_path = f"data/{cfg.robot.humanoid_type}/v1/singles/{bvh_basename}.json"
+        output_path = f"output/{cfg.robot.humanoid_type}/v1/singles/{bvh_basename}.json"
 
     out_dir = os.path.dirname(output_path)
     if out_dir:

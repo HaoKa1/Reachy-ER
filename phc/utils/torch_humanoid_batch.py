@@ -15,7 +15,6 @@ from scipy.spatial.transform import Rotation as sRot
 import xml.etree.ElementTree as ETree
 from easydict import EasyDict
 import scipy.ndimage.filters as filters
-import smpl_sim.poselib.core.rotation3d as pRot
 from lxml.etree import XMLParser, parse, ElementTree, Element, SubElement
 from lxml import etree
 from io import BytesIO
@@ -272,6 +271,7 @@ class Humanoid_Batch:
     
     @staticmethod
     def _compute_angular_velocity(r, time_delta: float, guassian_filter=True):
+        import smpl_sim.poselib.core.rotation3d as pRot  # lazy: only needed for return_full=True
         # assume the second last dimension is the time axis
         diff_quat_data = pRot.quat_identity_like(r).to(r)
         diff_quat_data[..., :-1, :, :] = pRot.quat_mul_norm(r[..., 1:, :, :], pRot.quat_inverse(r[..., :-1, :, :]))

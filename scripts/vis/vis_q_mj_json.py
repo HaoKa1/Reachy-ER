@@ -9,7 +9,6 @@ import xml.etree.ElementTree as ET
 sys.path.append(os.getcwd())
 
 
-from smpl_sim.poselib.skeleton.skeleton3d import SkeletonTree
 import torch
 
 import numpy as np
@@ -84,29 +83,16 @@ def key_call_back( keycode):
         print("not mapped", chr(keycode))
     
     
-def _pop_argv(name, default=None):
-    """Extract 'name=value' from sys.argv before Hydra sees it."""
-    for i, arg in enumerate(sys.argv):
-        if arg.startswith(f"{name}="):
-            sys.argv.pop(i)
-            return arg.split("=", 1)[1]
-    return default
-
-
-MOTION_NAME = _pop_argv("motion_name")
-
-        
 @hydra.main(version_base=None, config_path="../../phc/data/cfg", config_name="config")
 def main(cfg : DictConfig) -> None:
     global curr_start, num_motions, motion_id, motion_acc, time_step, dt, paused, motion_data_keys
     device = torch.device("cpu")
     humanoid_xml = cfg.robot.asset.assetFileName
-    sk_tree = SkeletonTree.from_mjcf(humanoid_xml)
-    
-    motion_name = MOTION_NAME
+
+    motion_name = cfg.motion_name
     if motion_name is None:
         raise ValueError("motion_name is required. Pass motion_name=<name> on the command line.")
-    motion_file = f"data/{cfg.robot.humanoid_type}/v1/singles/{motion_name}.json"
+    motion_file = f"output/{cfg.robot.humanoid_type}/v1/singles/{motion_name}.json"
     print(motion_file)
     with open(motion_file, "r") as f:
         motion_json = json.load(f)

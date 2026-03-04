@@ -1,11 +1,6 @@
 defaults:
   - _self_
-  - env: env_im
   - robot: smpl_humanoid
-  - learning: im
-  - sim: default_sim
-  - control: default_control
-  - domain_rand: default_dr
 
 project_name: "PHC"
 notes: "Default Notes"
@@ -42,6 +37,18 @@ debug: False
 follow: False
 add_proj: False
 real_traj: False
+
+# BVH retargeting parameters
+bvh_file: null
+bvh_format: auto
+ref_frame: 0
+train_iterations: 3000
+vis: false
+shape_json: null
+motion_fps: 50
+fitting_iterations: 500
+motion_name: null
+output: null
 
 hydra:
   job:

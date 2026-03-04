@@ -1,41 +1,13 @@
+# Install PyTorch separately via conda (see README_ZH.md):
+#   conda install pytorch torchvision torchaudio pytorch-cuda=12.1 -c pytorch -c nvidia
 mujoco
-# pytorch_lightning          # 训练框架，重定向不需要
 numpy-stl
-# vtk                        # 可视化工具包，训练相关
-# patchelf                   # Isaac Gym 相关
-# termcolor                  # 训练日志相关
-# torchgeometry              # 已弃用，训练相关
-# scikit-image               # 图像处理，训练相关
 numpy
 scipy
-# ipdb                       # 调试工具
-joblib>=1.2.0
-# opencv-python==4.6.0.66    # 计算机视觉，demo 相关
 tqdm
 pyyaml
-# wandb                      # 实验跟踪，训练相关
-# scikit-image               # 重复项
-# gym                        # RL 环境，训练相关
-git+https://github.com/ZhengyiLuo/smplx.git@master
-git+https://github.com/ZhengyiLuo/SMPLSim.git@master
 lxml
-# human_body_prior           # 人体先验模型，训练相关
-# autograd                   # 训练相关
-# scikit-learn               # 机器学习，训练相关
-# git+https://github.com/mattloper/chumpy  # 需单独安装，见下方说明
-# patchelf                   # 重复项
-# rl-games==1.1.4            # RL 训练库
-# wandb                      # 重复项
-# pyvirtualdisplay           # 虚拟显示，训练相关
-# chumpy                     # 重复项（已在上方通过 git 安装）
-# patchelf                   # 重复项
-# lxml                       # 重复项（已在上方列出）
-# ipdb                       # 重复项
-# chardet                    # 字符编码检测，不需要
-# cchardet                   # 字符编码检测，不需要
-# imageio-ffmpeg             # 视频 I/O，demo 相关
 easydict
 open3d
-# gdown                      # Google Drive 下载器
 hydra-core
 omegaconf
