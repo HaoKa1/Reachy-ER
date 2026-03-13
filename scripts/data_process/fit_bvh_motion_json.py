@@ -5,16 +5,26 @@ Replaces fit_smpl_motion.py: uses BVH joint positions instead of AMASS/SMPL,
 optimises robot DOFs, root rotation, and root position offset,
 and outputs JSON instead of pickle.
 
-Usage:
+Usage (single file):
     python scripts/data_process/fit_bvh_motion_json.py \
         robot=unitree_g1_fitting \
         bvh_file=data/bvh/example.bvh \
+        shape_json=output/g1/shape_optimized.json
+
+Usage (batch, up to 30 workers):
+    python scripts/data_process/fit_bvh_motion_json.py \
+        robot=unitree_g1_fitting \
+        bvh_dir=data/bvh/ \
         shape_json=output/g1/shape_optimized.json
 """
 
 import os
 import sys
 import json
+import glob
+import multiprocessing as mp
+from math import ceil
+from pathlib import Path
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -29,6 +39,7 @@ from phc.utils.bvh_utils import load_bvh_file
 import phc.utils.rotation_conversions as tRot
 
 import hydra
+from hydra.utils import get_original_cwd
 from omegaconf import DictConfig
 
 
@@ -214,59 +225,105 @@ def compute_contact_mask(
 
 
 # --------------------------------------------------------------------- #
-#  Main
+#  Core fitting function (top-level so it can be pickled by multiprocessing)
 # --------------------------------------------------------------------- #
 
-@hydra.main(version_base=None, config_path="../../phc/data/cfg", config_name="config")
-def main(cfg: DictConfig) -> None:
-    bvh_file = cfg.bvh_file
-    bvh_format = cfg.bvh_format
-    shape_json_path = cfg.shape_json
-    fitting_iterations = cfg.fitting_iterations
-    output_path = cfg.output
+def process_motion(key_names, key_name_to_bvhs, cfg):
+    """Fit BVH motion data to robot DOFs for a list of BVH files.
 
-    if bvh_file is None:
-        raise ValueError("bvh_file is required. Pass bvh_file=<path> on the command line.")
+    Mirrors PHC's process_motion(key_names, key_name_to_pkls, cfg).
+    Builds the FK model and loads the scale once per worker, then
+    iterates over key_names to process each BVH file.
 
-    # ----------------------------------------------------------------- #
-    #  1. Load robot FK model
-    # ----------------------------------------------------------------- #
+    Args:
+        key_names: list of motion names (BVH file stems) to process.
+        key_name_to_bvhs: dict mapping motion name -> absolute BVH file path.
+        cfg: Hydra DictConfig.
+    """
+    torch.set_num_threads(1)
     device = torch.device("cpu")
+
+    # ----------------------------------------------------------------- #
+    #  Build FK model once per worker
+    # ----------------------------------------------------------------- #
     humanoid_fk = Humanoid_Batch(cfg.robot)
     num_augment_joint = len(cfg.robot.extend_config)
-
     robot_joint_names_augment = humanoid_fk.body_names_augment
     robot_joint_pick = [pair[0] for pair in cfg.robot.joint_matches]
     smpl_joint_pick  = [pair[1] for pair in cfg.robot.joint_matches]
     robot_joint_pick_idx = [robot_joint_names_augment.index(j) for j in robot_joint_pick]
 
     # ----------------------------------------------------------------- #
-    #  2. Load scale from shape JSON
+    #  Load scale once per worker
     # ----------------------------------------------------------------- #
     root_scale_val = 1.0
     local_scale_dict = {}
+    shape_json_path = cfg.shape_json
     if shape_json_path is not None:
         with open(shape_json_path, "r") as f:
             shape_data = json.load(f)
         if "root_scale" in shape_data:
             root_scale_val = shape_data["root_scale"]
             local_scale_dict = shape_data.get("local_scale", {})
-            print(f"Loaded root_scale={root_scale_val:.6f}, local_scale({len(local_scale_dict)} joints) from {shape_json_path}")
+            print(f"[pid={os.getpid()}] Loaded root_scale={root_scale_val:.6f}, "
+                  f"local_scale({len(local_scale_dict)} joints) from {shape_json_path}")
         elif "scale" in shape_data:
             root_scale_val = shape_data["scale"]
-            print(f"Loaded legacy scale={root_scale_val:.6f} (uniform) from {shape_json_path}")
+            print(f"[pid={os.getpid()}] Loaded legacy scale={root_scale_val:.6f} from {shape_json_path}")
         else:
-            print(f"Warning: shape_json has neither 'scale' nor 'root_scale' — using 1.0")
+            print(f"[pid={os.getpid()}] Warning: shape_json has no scale field — using 1.0")
     else:
-        print("No shape_json provided — using scale=1.0")
+        print(f"[pid={os.getpid()}] No shape_json provided — using scale=1.0")
+
+    fitting_iterations = cfg.fitting_iterations
+    bvh_format = cfg.bvh_format
+    output_base = cfg.output  # may be None
 
     # ----------------------------------------------------------------- #
-    #  3. Load BVH data
+    #  Process each BVH file
     # ----------------------------------------------------------------- #
-    print(f"Loading BVH: {bvh_file}  (format={bvh_format})")
+    pbar = tqdm(key_names, desc=f"pid={os.getpid()}", position=0)
+    for data_key in pbar:
+        bvh_file = key_name_to_bvhs[data_key]
+        pbar.set_description(f"pid={os.getpid()} | {data_key}")
+
+        try:
+            _fit_single(
+                data_key=data_key,
+                bvh_file=bvh_file,
+                bvh_format=bvh_format,
+                humanoid_fk=humanoid_fk,
+                num_augment_joint=num_augment_joint,
+                robot_joint_pick=robot_joint_pick,
+                smpl_joint_pick=smpl_joint_pick,
+                robot_joint_pick_idx=robot_joint_pick_idx,
+                root_scale_val=root_scale_val,
+                local_scale_dict=local_scale_dict,
+                fitting_iterations=fitting_iterations,
+                device=device,
+                robot_humanoid_type=cfg.robot.humanoid_type,
+                output_base=output_base,
+            )
+        except Exception as e:
+            print(f"[pid={os.getpid()}] Error processing '{data_key}': {e}")
+            import traceback; traceback.print_exc()
+
+
+def _fit_single(
+    data_key, bvh_file, bvh_format,
+    humanoid_fk, num_augment_joint,
+    robot_joint_pick, smpl_joint_pick, robot_joint_pick_idx,
+    root_scale_val, local_scale_dict,
+    fitting_iterations, device,
+    robot_humanoid_type, output_base,
+):
+    """Fit one BVH file and save the result as JSON."""
+
+    # ----------------------------------------------------------------- #
+    #  Load BVH data
+    # ----------------------------------------------------------------- #
     bvh_frames, source_fps = load_bvh_file(bvh_file, format=bvh_format)
 
-    # Build joint name mapping from actual BVH skeleton
     available_joints = set(bvh_frames[0].keys())
     mapping = build_smpl_to_bvh_mapping(available_joints)
 
@@ -278,8 +335,12 @@ def main(cfg: DictConfig) -> None:
                 f"Available BVH joints: {sorted(available_joints)}"
             )
         bvh_joint_pick.append(mapping[sname])
+
     total_frames = len(bvh_frames)
-    print(f"BVH total frames: {total_frames}, source FPS: {source_fps}")
+    if total_frames < 10:
+        raise ValueError(f"Too few frames ({total_frames}). Need at least 10.")
+
+    contact_mask = compute_contact_mask(bvh_frames)  # (N, 2)
 
     # Build per-joint local scale vector (K,)
     local_scale_vec = torch.tensor(
@@ -288,25 +349,18 @@ def main(cfg: DictConfig) -> None:
     )  # (K,)
     root_scale = torch.tensor([root_scale_val], dtype=torch.float32)
 
-    # Extract joint positions: (N, J, 3)
+    # Extract joint positions: (N, K, 3)
     joints = extract_bvh_all_frames(bvh_frames, bvh_joint_pick)
     N = joints.shape[0]
-    print(f"Using {N} frames at source FPS {source_fps}")
-
-    contact_mask = compute_contact_mask(bvh_frames)  # (N, 2)
-
-    if N < 10:
-        raise ValueError(f"Too few frames ({N}). Need at least 10.")
 
     # ----------------------------------------------------------------- #
-    #  4. Apply scale and ground alignment
+    #  Apply scale and ground alignment
     # ----------------------------------------------------------------- #
     with torch.no_grad():
         root_pos = joints[:, 0:1, :]
         joints = (joints - root_pos) * local_scale_vec[None, :, None] \
-               + root_pos * root_scale   # (N, K, 3)
+               + root_pos * root_scale
 
-    # Ground alignment: lower the skeleton so the lowest foot joint touches z=0
     foot_indices = []
     foot_candidates = ["LeftFootMod", "RightFootMod", "LeftFoot", "RightFoot",
                        "LeftToe", "RightToe", "LeftToeBase", "RightToeBase"]
@@ -319,15 +373,13 @@ def main(cfg: DictConfig) -> None:
         z_min = joints[:, :, 2].min().item()
     joints[..., 2] -= z_min
 
-    # Root translation (already offset by joint[0])
     root_trans_offset = joints[:, 0, :].clone()
 
     # ----------------------------------------------------------------- #
-    #  5. Extract root heading from BVH orientation
+    #  Extract root heading from BVH orientation
     # ----------------------------------------------------------------- #
     root_name_bvh = mapping.get("Pelvis", "Hips")
     root_quats_wxyz = extract_bvh_root_orientations(bvh_frames, root_name_bvh)
-    # Convert wxyz → xyzw for heading extraction
     root_quats_xyzw = root_quats_wxyz[:, [1, 2, 3, 0]]
     heading_quat_xyzw = calc_heading_quat(torch.from_numpy(root_quats_xyzw).float())
     gt_root_rot = torch.from_numpy(
@@ -335,7 +387,7 @@ def main(cfg: DictConfig) -> None:
     ).float()
 
     # ----------------------------------------------------------------- #
-    #  6. Initialise optimisation variables
+    #  Initialise optimisation variables
     # ----------------------------------------------------------------- #
     dof_pos_new = Variable(
         torch.zeros((1, N, humanoid_fk.num_dof, 1), device=device),
@@ -349,11 +401,10 @@ def main(cfg: DictConfig) -> None:
     sigma = 0.75
 
     # ----------------------------------------------------------------- #
-    #  7. Optimisation loop
+    #  Optimisation loop
     # ----------------------------------------------------------------- #
-    print(f"Start motion fitting ({fitting_iterations} iterations) ...")
-    pbar = tqdm(range(fitting_iterations))
-    for iteration in pbar:
+    loss = torch.tensor(0.0)
+    for iteration in range(fitting_iterations):
         pose_aa = torch.cat([
             root_rot_new[None, :, None],
             humanoid_fk.dof_axis * dof_pos_new,
@@ -382,8 +433,6 @@ def main(cfg: DictConfig) -> None:
             humanoid_fk.joints_range[:, 1, None],
         )
 
-        pbar.set_description_str(f"Iter {iteration} — loss: {loss.item() * 1000:.3f}")
-
         dof_squeezed = dof_pos_new.squeeze()
         dof_transposed = dof_squeezed.transpose(1, 0)
         dof_smoothed = gaussian_filter_1d_batch(
@@ -392,7 +441,7 @@ def main(cfg: DictConfig) -> None:
         dof_pos_new.data = dof_smoothed.transpose(2, 1)[..., None]
 
     # ----------------------------------------------------------------- #
-    #  8. Final clamp + build output pose
+    #  Final clamp + height correction
     # ----------------------------------------------------------------- #
     dof_pos_new.data.clamp_(
         humanoid_fk.joints_range[:, 0, None],
@@ -418,34 +467,30 @@ def main(cfg: DictConfig) -> None:
     root_trans_final[..., 2] -= height_diff
 
     # ----------------------------------------------------------------- #
-    #  8b. Final FK for local_body_pos
+    #  Final FK for local_body_pos
     # ----------------------------------------------------------------- #
     with torch.no_grad():
         fk_final = humanoid_fk.fk_batch(pose_aa_final, root_trans_final[None,])
     if num_augment_joint > 0:
-        global_body_pos_final = fk_final.global_translation_extend[0]   # (N, J_aug, 3)
+        global_body_pos_final = fk_final.global_translation_extend[0]
     else:
-        global_body_pos_final = fk_final.global_translation[0]          # (N, J, 3)
+        global_body_pos_final = fk_final.global_translation[0]
 
     local_body_pos = compute_local_body_pos(global_body_pos_final, root_rot_new.detach())
 
     # ----------------------------------------------------------------- #
-    #  9. Save JSON
+    #  Save JSON
     # ----------------------------------------------------------------- #
-    if output_path is None:
-        os.makedirs(f"output/{cfg.robot.humanoid_type}/v1/singles", exist_ok=True)
-        bvh_basename = os.path.splitext(os.path.basename(bvh_file))[0]
-        output_path = f"output/{cfg.robot.humanoid_type}/v1/singles/{bvh_basename}.json"
+    if output_base is not None:
+        output_path = os.path.join(output_base, f"{data_key}.json")
+    else:
+        output_path = f"output/{robot_humanoid_type}/v1/singles/{data_key}.json"
 
-    out_dir = os.path.dirname(output_path)
-    if out_dir:
-        os.makedirs(out_dir, exist_ok=True)
-
-    joints_dump = joints.detach().numpy().tolist()
+    os.makedirs(os.path.dirname(output_path), exist_ok=True)
 
     result = {
         "fps": source_fps,
-        "robot_type": cfg.robot.humanoid_type,
+        "robot_type": robot_humanoid_type,
         "num_frames": N,
         "dof_names": humanoid_fk.dof_names,
         "bvh_joint_names": bvh_joint_pick,
@@ -454,7 +499,7 @@ def main(cfg: DictConfig) -> None:
         "root_rot": sRot.from_rotvec(
             root_rot_new.detach().numpy()
         ).as_quat().tolist(),
-        "bvh_joints": joints_dump,
+        "bvh_joints": joints.detach().numpy().tolist(),
         "local_body_pos": local_body_pos.detach().numpy().tolist(),
         "contact_mask": contact_mask.tolist(),
     }
@@ -462,8 +507,68 @@ def main(cfg: DictConfig) -> None:
     with open(output_path, "w") as f:
         json.dump(result, f, indent=2, ensure_ascii=False)
 
-    print(f"Saved motion fitting result to {output_path}")
-    print(f"  frames={N}, robot={cfg.robot.humanoid_type}, final_loss={loss.item()*1000:.3f}")
+    print(f"[pid={os.getpid()}] Saved {data_key} → {output_path} "
+          f"(frames={N}, loss={loss.item()*1000:.3f})")
+
+
+# --------------------------------------------------------------------- #
+#  Entry point
+# --------------------------------------------------------------------- #
+
+@hydra.main(version_base=None, config_path="../../phc/data/cfg", config_name="config")
+def main(cfg: DictConfig) -> None:
+    torch.set_num_threads(1)
+    if hasattr(mp, 'set_sharing_strategy'):
+        mp.set_sharing_strategy('file_descriptor')
+
+    orig_cwd = get_original_cwd()
+
+    def _abs(p):
+        """Resolve a path relative to the original working directory."""
+        if p is None:
+            return None
+        return p if os.path.isabs(p) else os.path.join(orig_cwd, p)
+
+    bvh_dir  = _abs(cfg.get("bvh_dir"))
+    bvh_file = _abs(cfg.bvh_file)
+
+    if bvh_dir is not None:
+        # ----------------------------------------------------------------- #
+        #  Batch mode: scan directory for .bvh files, dispatch to workers
+        # ----------------------------------------------------------------- #
+        bvh_files = sorted(glob.glob(os.path.join(bvh_dir, "*.bvh")))
+        if not bvh_files:
+            raise ValueError(f"No .bvh files found in {bvh_dir}")
+        key_name_to_bvhs = {Path(f).stem: f for f in bvh_files}
+        key_names = list(key_name_to_bvhs.keys())
+        print(f"Found {len(key_names)} BVH files in {bvh_dir}")
+
+        num_jobs = min(30, len(key_names))
+        chunk = max(1, ceil(len(key_names) / num_jobs))
+        chunks = [key_names[i:i + chunk] for i in range(0, len(key_names), chunk)]
+        job_args = [(c, key_name_to_bvhs, cfg) for c in chunks]
+
+        if len(job_args) == 1:
+            process_motion(key_names, key_name_to_bvhs, cfg)
+        else:
+            pool = mp.Pool(num_jobs)
+            pool.starmap(process_motion, job_args)
+            pool.close()
+            pool.join()
+
+    elif bvh_file is not None:
+        # ----------------------------------------------------------------- #
+        #  Single file mode (backward compatible)
+        # ----------------------------------------------------------------- #
+        key = Path(bvh_file).stem
+        process_motion([key], {key: bvh_file}, cfg)
+
+    else:
+        raise ValueError(
+            "Must provide bvh_file or bvh_dir.\n"
+            "  Single:  bvh_file=data/bvh/example.bvh\n"
+            "  Batch:   bvh_dir=data/bvh/"
+        )
 
 
 if __name__ == "__main__":

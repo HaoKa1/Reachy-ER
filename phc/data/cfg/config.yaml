@@ -1,6 +1,6 @@
 defaults:
   - _self_
-  - robot: smpl_humanoid
+  - robot: cr1
 
 project_name: "PHC"
 notes: "Default Notes"
@@ -39,7 +39,8 @@ add_proj: False
 real_traj: False
 
 # BVH retargeting parameters
-bvh_file: null
+bvh_file: null       # single BVH file path
+bvh_dir: null        # batch mode: directory containing .bvh files
 bvh_format: auto
 ref_frame: 0
 train_iterations: 3000
@@ -47,7 +48,8 @@ vis: false
 shape_json: null
 motion_fps: 50
 fitting_iterations: 500
-motion_name: null
+motion_name: null    # single JSON motion name (file stem)
+motion_dir: null     # batch vis mode: directory containing .json motion files
 output: null
 
 hydra:

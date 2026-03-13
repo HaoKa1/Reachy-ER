@@ -1,10 +1,11 @@
 import os
 import sys
 import time
-import argparse
+import glob
 import pdb
 import os.path as osp
 import xml.etree.ElementTree as ET
+from pathlib import Path
 
 sys.path.append(os.getcwd())
 
@@ -20,6 +21,7 @@ import mujoco.viewer
 from scipy.spatial.transform import Rotation as sRot
 import json
 import hydra
+from hydra.utils import get_original_cwd
 from omegaconf import DictConfig, OmegaConf
 
 
@@ -66,7 +68,7 @@ def add_visual_capsule(scene, point1, point2, radius, rgba):
                          np.array(point1, dtype=np.float64),
                          np.array(point2, dtype=np.float64))
 
-def key_call_back( keycode):
+def key_call_back(keycode):
     global curr_start, num_motions, motion_id, motion_acc, time_step, dt, paused, motion_data_keys
     if chr(keycode) == "R":
         print("Reset")
@@ -75,97 +77,118 @@ def key_call_back( keycode):
         print("Paused")
         paused = not paused
     elif chr(keycode) == "T":
-        print("next")
-        motion_id += 1
-        curr_motion_key = motion_data_keys[motion_id]
-        print(curr_motion_key)
+        motion_id = (motion_id + 1) % len(motion_data_keys)
+        time_step = 0
+        print(f"Switched to: {motion_data_keys[motion_id]}")
     else:
         print("not mapped", chr(keycode))
-    
-    
+
+
 @hydra.main(version_base=None, config_path="../../phc/data/cfg", config_name="config")
 def main(cfg : DictConfig) -> None:
     global curr_start, num_motions, motion_id, motion_acc, time_step, dt, paused, motion_data_keys
     device = torch.device("cpu")
     humanoid_xml = cfg.robot.asset.assetFileName
 
+    orig_cwd = get_original_cwd()
+
+    motion_dir  = cfg.get("motion_dir")
     motion_name = cfg.motion_name
-    if motion_name is None:
-        raise ValueError("motion_name is required. Pass motion_name=<name> on the command line.")
-    motion_file = f"output/{cfg.robot.humanoid_type}/v1/singles/{motion_name}.json"
-    print(motion_file)
-    with open(motion_file, "r") as f:
-        motion_json = json.load(f)
 
-    motion_fps = motion_json.get("fps", 50)
-    curr_start, num_motions, motion_id, motion_acc, time_step, dt, paused = 0, 1, 0, set(), 0, 1.0/motion_fps, False
-    print(f"Playback FPS: {motion_fps}")
+    motion_data = {}
+    motion_fps = None
 
-    motion_entry = {
-        "dof": np.array(motion_json["dof"]),
-        "root_trans_offset": np.array(motion_json["root_trans_offset"]),
-        "root_rot": np.array(motion_json["root_rot"]),
-        "bvh_joints": np.array(motion_json["bvh_joints"]),
-    }
-    # Wrap in a dict keyed by motion name (same structure as pkl)
-    motion_data = {motion_name: motion_entry}
+    if motion_dir is not None:
+        # ----------------------------------------------------------------- #
+        #  Batch mode: load all JSON files from a directory
+        # ----------------------------------------------------------------- #
+        motion_dir_abs = motion_dir if os.path.isabs(motion_dir) \
+                         else os.path.join(orig_cwd, motion_dir)
+        json_files = sorted(glob.glob(os.path.join(motion_dir_abs, "*.json")))
+        if not json_files:
+            raise ValueError(f"No .json files found in {motion_dir_abs}")
+        print(f"Loading {len(json_files)} motion files from {motion_dir_abs}")
+        for f in json_files:
+            name = Path(f).stem
+            with open(f, "r") as fp:
+                j = json.load(fp)
+            if motion_fps is None:
+                motion_fps = j.get("fps", 50)
+            motion_data[name] = {
+                "dof":               np.array(j["dof"]),
+                "root_trans_offset": np.array(j["root_trans_offset"]),
+                "root_rot":          np.array(j["root_rot"]),
+                "bvh_joints":        np.array(j["bvh_joints"]),
+            }
+        print(f"Loaded {len(motion_data)} motions, FPS={motion_fps}")
+
+    elif motion_name is not None:
+        # ----------------------------------------------------------------- #
+        #  Single file mode (backward compatible)
+        # ----------------------------------------------------------------- #
+        motion_file = f"output/{cfg.robot.humanoid_type}/v1/singles/{motion_name}.json"
+        motion_file_abs = motion_file if os.path.isabs(motion_file) \
+                          else os.path.join(orig_cwd, motion_file)
+        print(motion_file_abs)
+        with open(motion_file_abs, "r") as f:
+            motion_json = json.load(f)
+        motion_fps = motion_json.get("fps", 50)
+        motion_data[motion_name] = {
+            "dof":               np.array(motion_json["dof"]),
+            "root_trans_offset": np.array(motion_json["root_trans_offset"]),
+            "root_rot":          np.array(motion_json["root_rot"]),
+            "bvh_joints":        np.array(motion_json["bvh_joints"]),
+        }
+
+    else:
+        raise ValueError(
+            "Must provide motion_name or motion_dir.\n"
+            "  Single:    motion_name=<stem>\n"
+            "  Directory: motion_dir=output/g1/v1/singles/"
+        )
+
     motion_data_keys = list(motion_data.keys())
-    
-    
+    curr_start, num_motions, motion_id, motion_acc, time_step, paused = \
+        0, len(motion_data_keys), 0, set(), 0, False
+    dt = 1.0 / motion_fps
+    print(f"Playback FPS: {motion_fps} | {len(motion_data_keys)} motion(s) loaded")
+    print(f"Keys: R=rewind  Space=pause  T=next motion")
+
+
     mj_model, injected = _load_mj_model_with_freejoint(humanoid_xml)
     mj_data = mujoco.MjData(mj_model)
     if injected:
         print(f"Injected freejoint into model (nq: {mj_model.nq - 7} joints + 7 root)")
-    
-    
+
+
     RECORDING = False
-    
+
     mj_model.opt.timestep = dt
     with mujoco.viewer.launch_passive(mj_model, mj_data, key_callback=key_call_back) as viewer:
         for _ in range(50):
             add_visual_capsule(viewer.user_scn, np.zeros(3), np.array([0.001, 0, 0]), 0.05, np.array([1, 0, 0, 1]))
-        # for _ in range(24):
-        #     add_visual_capsule(viewer.user_scn, np.zeros(3), np.array([0.001, 0, 0]), 0.05, np.array([0, 1, 0, 1]))
-        # Close the viewer automatically after 30 wall-seconds.
         while viewer.is_running():
             step_start = time.time()
             curr_motion_key = motion_data_keys[motion_id]
             curr_motion = motion_data[curr_motion_key]
             curr_time = int(time_step/dt) % curr_motion['dof'].shape[0]
-            
+
             mj_data.qpos[:3] = curr_motion['root_trans_offset'][curr_time]
             mj_data.qpos[3:7] = curr_motion['root_rot'][curr_time][[3, 0, 1, 2]]
             mj_data.qpos[7:] = curr_motion['dof'][curr_time]
-                
+
             mujoco.mj_forward(mj_model, mj_data)
             if not paused:
                 time_step += dt
 
-            # pose_aa_h1_new = torch.cat([torch.from_numpy(sRot.from_quat(root_rot).as_rotvec()[None, :, None]), H1_ROTATION_AXIS * dof_pos[None, ..., None], torch.zeros((1, 1, 2, 3))], axis = 2).float()
-            # for i in range(rg_pos_t.shape[1]):
-            #     if not i in [20, 21, 22]:
-            #         continue
-            #     viewer.user_scn.geoms[i].pos = rg_pos_t[0, i]
-            
             joint_gt = motion_data[curr_motion_key]['bvh_joints']
             for i in range(joint_gt.shape[1]):
                 viewer.user_scn.geoms[i].pos = joint_gt[curr_time, i]
-                
-            # joints_opt = kps_dict['j3d_h1'].squeeze()#[h1_joint_pick_idx]
-            # for i in range(len(joints_opt)):
-            #     viewer.user_scn.geoms[i].pos = joints_opt[i]
-                
 
-            # Pick up changes to the physics state, apply perturbations, update options from GUI.
             viewer.sync()
             time_until_next_step = mj_model.opt.timestep - (time.time() - step_start)
             if time_until_next_step > 0:
                 time.sleep(time_until_next_step)
-
-            # if RECORDING and time_step > motion_len:
-            #     curr_start += num_motions
-            #     motion_lib.load_motions(skeleton_trees=[sk_tree] * num_motions, gender_betas=[torch.zeros(17)] * num_motions, limb_weights=[np.zeros(10)] * num_motions, random_sample=False, start_idx=curr_start)
-            #     time_step = 0
 
 if __name__ == "__main__":
     main()
