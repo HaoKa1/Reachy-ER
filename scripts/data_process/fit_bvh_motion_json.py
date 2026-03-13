@@ -26,6 +26,7 @@ sys.path.append(os.getcwd())
 
 from phc.utils.torch_humanoid_batch import Humanoid_Batch
 from phc.utils.bvh_utils import load_bvh_file
+import phc.utils.rotation_conversions as tRot
 
 import hydra
 from omegaconf import DictConfig
@@ -136,6 +137,82 @@ def extract_bvh_root_orientations(bvh_frames: list, root_name: str = "Hips") -> 
     return np.array(quats)
 
 
+def _calc_heading_quat_inv(root_rot_aa: torch.Tensor) -> torch.Tensor:
+    """Compute inverse yaw quaternion (wxyz) from root axis-angle (N, 3).
+
+    Extracts the yaw (Z-axis rotation) from the root orientation and returns
+    its inverse, used to align body positions to the heading frame.
+    """
+    root_rot_wxyz = tRot.axis_angle_to_quaternion(root_rot_aa)    # (N, 4) wxyz
+    rot_mat = tRot.quaternion_to_matrix(root_rot_wxyz)             # (N, 3, 3)
+    heading_vec = rot_mat[..., 0]                                  # x-axis column, (N, 3)
+    heading = torch.atan2(heading_vec[..., 1], heading_vec[..., 0])  # (N,)
+    half = heading * 0.5
+    heading_quat = torch.stack([
+        torch.cos(half),
+        torch.zeros_like(half),
+        torch.zeros_like(half),
+        torch.sin(half),
+    ], dim=-1)  # (N, 4) wxyz — yaw-only rotation around Z
+    return tRot.quaternion_invert(heading_quat)                    # (N, 4) wxyz
+
+
+def compute_local_body_pos(
+    global_body_pos: torch.Tensor,
+    root_rot_aa: torch.Tensor,
+) -> torch.Tensor:
+    """Compute heading-aligned local body positions (N, J, 3).
+
+    Steps:
+      1. Subtract root position → relative body positions
+      2. Apply inverse yaw rotation to align +X to heading direction
+
+    Args:
+        global_body_pos: (N, J, 3) world-space body positions from FK.
+        root_rot_aa: (N, 3) root axis-angle (detached from computation graph).
+    Returns:
+        (N, J, 3) body positions relative to root, rotated to heading frame.
+    """
+    root_pos = global_body_pos[:, 0:1, :]           # (N, 1, 3)
+    relative_pos = global_body_pos - root_pos        # (N, J, 3)
+    heading_inv = _calc_heading_quat_inv(root_rot_aa)
+    heading_inv_exp = heading_inv.unsqueeze(1).expand(-1, relative_pos.shape[1], -1)
+    return tRot.quaternion_apply(heading_inv_exp, relative_pos)    # (N, J, 3)
+
+
+def compute_contact_mask(
+    bvh_frames: list,
+    left_foot: str = 'LeftFoot',
+    right_foot: str = 'RightFoot',
+    vel_threshold: float = 0.002,
+    height_threshold: float = 0.1,
+) -> np.ndarray:
+    """Binary left/right foot contact mask from BVH global positions.
+
+    Args:
+        bvh_frames: list of frame dicts {bone_name: [pos_zup_metres, quat_wxyz]}.
+        left_foot: BVH bone name for left foot.
+        right_foot: BVH bone name for right foot.
+        vel_threshold: squared velocity threshold (m²) below which foot is stationary.
+        height_threshold: Z height (m) below which foot is considered grounded.
+    Returns:
+        (N, 2) float32 array of [left_contact, right_contact] per frame.
+    """
+    N = len(bvh_frames)
+    contact = np.zeros((N, 2), dtype=np.float32)
+    if left_foot not in bvh_frames[0] or right_foot not in bvh_frames[0]:
+        return contact
+    for col, foot in enumerate([left_foot, right_foot]):
+        pos = np.array([bvh_frames[i][foot][0] for i in range(N)])  # (N, 3) Z-up metres
+        vel = np.sum((pos[1:] - pos[:-1]) ** 2, axis=-1)             # (N-1,) squared speed
+        height = pos[:, 2]                                            # Z = height
+        c = np.zeros(N, dtype=np.float32)
+        c[1:] = ((vel < vel_threshold) & (height[1:] < height_threshold)).astype(np.float32)
+        c[0] = c[1]
+        contact[:, col] = c
+    return contact
+
+
 # --------------------------------------------------------------------- #
 #  Main
 # --------------------------------------------------------------------- #
@@ -145,7 +222,6 @@ def main(cfg: DictConfig) -> None:
     bvh_file = cfg.bvh_file
     bvh_format = cfg.bvh_format
     shape_json_path = cfg.shape_json
-    target_fps = cfg.motion_fps
     fitting_iterations = cfg.fitting_iterations
     output_path = cfg.output
 
@@ -167,16 +243,22 @@ def main(cfg: DictConfig) -> None:
     # ----------------------------------------------------------------- #
     #  2. Load scale from shape JSON
     # ----------------------------------------------------------------- #
-    scale_val = 1.0
+    root_scale_val = 1.0
+    local_scale_dict = {}
     if shape_json_path is not None:
         with open(shape_json_path, "r") as f:
             shape_data = json.load(f)
-        scale_val = shape_data["scale"]
-        print(f"Loaded scale={scale_val:.6f} from {shape_json_path}")
+        if "root_scale" in shape_data:
+            root_scale_val = shape_data["root_scale"]
+            local_scale_dict = shape_data.get("local_scale", {})
+            print(f"Loaded root_scale={root_scale_val:.6f}, local_scale({len(local_scale_dict)} joints) from {shape_json_path}")
+        elif "scale" in shape_data:
+            root_scale_val = shape_data["scale"]
+            print(f"Loaded legacy scale={root_scale_val:.6f} (uniform) from {shape_json_path}")
+        else:
+            print(f"Warning: shape_json has neither 'scale' nor 'root_scale' — using 1.0")
     else:
         print("No shape_json provided — using scale=1.0")
-
-    scale = torch.tensor([scale_val], dtype=torch.float32)
 
     # ----------------------------------------------------------------- #
     #  3. Load BVH data
@@ -199,13 +281,19 @@ def main(cfg: DictConfig) -> None:
     total_frames = len(bvh_frames)
     print(f"BVH total frames: {total_frames}, source FPS: {source_fps}")
 
-    skip = max(1, int(round(source_fps / target_fps)))
-    bvh_frames_ds = bvh_frames[::skip]
+    # Build per-joint local scale vector (K,)
+    local_scale_vec = torch.tensor(
+        [local_scale_dict.get(rj, root_scale_val) for rj in robot_joint_pick],
+        dtype=torch.float32,
+    )  # (K,)
+    root_scale = torch.tensor([root_scale_val], dtype=torch.float32)
 
     # Extract joint positions: (N, J, 3)
-    joints = extract_bvh_all_frames(bvh_frames_ds, bvh_joint_pick)
+    joints = extract_bvh_all_frames(bvh_frames, bvh_joint_pick)
     N = joints.shape[0]
-    print(f"Using {N} frames (skip={skip})")
+    print(f"Using {N} frames at source FPS {source_fps}")
+
+    contact_mask = compute_contact_mask(bvh_frames)  # (N, 2)
 
     if N < 10:
         raise ValueError(f"Too few frames ({N}). Need at least 10.")
@@ -215,7 +303,8 @@ def main(cfg: DictConfig) -> None:
     # ----------------------------------------------------------------- #
     with torch.no_grad():
         root_pos = joints[:, 0:1, :]
-        joints = (joints - root_pos) * scale + root_pos
+        joints = (joints - root_pos) * local_scale_vec[None, :, None] \
+               + root_pos * root_scale   # (N, K, 3)
 
     # Ground alignment: lower the skeleton so the lowest foot joint touches z=0
     foot_indices = []
@@ -237,7 +326,7 @@ def main(cfg: DictConfig) -> None:
     #  5. Extract root heading from BVH orientation
     # ----------------------------------------------------------------- #
     root_name_bvh = mapping.get("Pelvis", "Hips")
-    root_quats_wxyz = extract_bvh_root_orientations(bvh_frames_ds, root_name_bvh)
+    root_quats_wxyz = extract_bvh_root_orientations(bvh_frames, root_name_bvh)
     # Convert wxyz → xyzw for heading extraction
     root_quats_xyzw = root_quats_wxyz[:, [1, 2, 3, 0]]
     heading_quat_xyzw = calc_heading_quat(torch.from_numpy(root_quats_xyzw).float())
@@ -329,6 +418,18 @@ def main(cfg: DictConfig) -> None:
     root_trans_final[..., 2] -= height_diff
 
     # ----------------------------------------------------------------- #
+    #  8b. Final FK for local_body_pos
+    # ----------------------------------------------------------------- #
+    with torch.no_grad():
+        fk_final = humanoid_fk.fk_batch(pose_aa_final, root_trans_final[None,])
+    if num_augment_joint > 0:
+        global_body_pos_final = fk_final.global_translation_extend[0]   # (N, J_aug, 3)
+    else:
+        global_body_pos_final = fk_final.global_translation[0]          # (N, J, 3)
+
+    local_body_pos = compute_local_body_pos(global_body_pos_final, root_rot_new.detach())
+
+    # ----------------------------------------------------------------- #
     #  9. Save JSON
     # ----------------------------------------------------------------- #
     if output_path is None:
@@ -343,7 +444,7 @@ def main(cfg: DictConfig) -> None:
     joints_dump = joints.detach().numpy().tolist()
 
     result = {
-        "fps": target_fps,
+        "fps": source_fps,
         "robot_type": cfg.robot.humanoid_type,
         "num_frames": N,
         "dof_names": humanoid_fk.dof_names,
@@ -354,6 +455,8 @@ def main(cfg: DictConfig) -> None:
             root_rot_new.detach().numpy()
         ).as_quat().tolist(),
         "bvh_joints": joints_dump,
+        "local_body_pos": local_body_pos.detach().numpy().tolist(),
+        "contact_mask": contact_mask.tolist(),
     }
 
     with open(output_path, "w") as f:

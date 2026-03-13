@@ -20,21 +20,51 @@ from scipy.spatial.transform import Rotation as R
 # ===================================================================== #
 
 def _length(x, axis=-1, keepdims=True):
+    """
+    Computes vector norm along a tensor axis(axes)
+
+    :param x: tensor
+    :param axis: axis(axes) along which to compute the norm
+    :param keepdims: indicates if the dimension(s) on axis should be kept
+    :return: The length or vector of lengths.
+    """
     return np.sqrt(np.sum(x * x, axis=axis, keepdims=keepdims))
 
 
 def _normalize(x, axis=-1, eps=1e-8):
+    """
+    Normalizes a tensor over some axis (axes)
+
+    :param x: data tensor
+    :param axis: axis(axes) along which to compute the norm
+    :param eps: epsilon to prevent numerical instabilities
+    :return: The normalized tensor
+    """
     return x / (_length(x, axis=axis) + eps)
 
 
 def _angle_axis_to_quat(angle, axis):
+    """
+    Converts from and angle-axis representation to a quaternion representation
+
+    :param angle: angles tensor
+    :param axis: axis tensor
+    :return: quaternion tensor
+    """
     c = np.cos(angle / 2.0)[..., np.newaxis]
     s = np.sin(angle / 2.0)[..., np.newaxis]
     return np.concatenate([c, s * axis], axis=-1)
 
 
 def euler_to_quat(e, order='zyx'):
-    """Convert euler angles (radians) to quaternions (wxyz)."""
+    """
+
+    Converts from an euler representation to a quaternion representation
+
+    :param e: euler tensor
+    :param order: order of euler rotations
+    :return: quaternion tensor
+    """
     axis = {
         'x': np.asarray([1, 0, 0], dtype=np.float32),
         'y': np.asarray([0, 1, 0], dtype=np.float32),
@@ -47,7 +77,13 @@ def euler_to_quat(e, order='zyx'):
 
 
 def quat_mul(x, y):
-    """Quaternion multiplication (wxyz convention)."""
+    """
+    Performs quaternion multiplication on arrays of quaternions
+
+    :param x: tensor of quaternions of shape (..., Nb of joints, 4)
+    :param y: tensor of quaternions of shape (..., Nb of joints, 4)
+    :return: The resulting quaternions
+    """
     x0, x1, x2, x3 = x[..., 0:1], x[..., 1:2], x[..., 2:3], x[..., 3:4]
     y0, y1, y2, y3 = y[..., 0:1], y[..., 1:2], y[..., 2:3], y[..., 3:4]
     return np.concatenate([
@@ -59,7 +95,13 @@ def quat_mul(x, y):
 
 
 def quat_mul_vec(q, x):
-    """Rotate 3D vectors by quaternions (wxyz convention)."""
+    """
+    Performs multiplication of an array of 3D vectors by an array of quaternions (rotation).
+
+    :param q: tensor of quaternions of shape (..., Nb of joints, 4)
+    :param x: tensor of vectors of shape (..., Nb of joints, 3)
+    :return: the resulting array of rotated vectors
+    """
     t = 2.0 * np.cross(q[..., 1:], x)
     return x + q[..., 0][..., np.newaxis] * t + np.cross(q[..., 1:], t)
 
@@ -245,6 +287,40 @@ def read_bvh(filename, start=None, end=None, order=None):
 
     fps = round(1.0 / frametime) if frametime > 0 else 30.0
     return Anim(rotations, positions, offsets, parents, names, fps=fps)
+
+
+def get_tpose_positions(bvh_file, pose_override=None):
+    """Extract T-pose joint positions from BVH HIERARCHY offsets (no motion frames needed).
+
+    Uses identity quaternions with the skeleton offsets to compute global positions,
+    replicating what the BVH hierarchy encodes as the rest/T-pose.
+    Applies Y-up → Z-up coordinate transform and converts cm → m.
+
+    Args:
+        bvh_file: path to .bvh file.
+        pose_override: optional dict mapping BVH bone name → (4,) float32 wxyz quaternion.
+                       Overrides the identity rotation for the specified joint, allowing
+                       the BVH T-pose to be adjusted to match the robot's zero-pose
+                       (analogous to bvh_retarget's bvh_zero_pose_modifier / PHC's
+                       smpl_pose_modifier).
+    Returns:
+        tpose_zup: (J, 3) float32 array of global joint positions in Z-up metres.
+        bone_names: list[str] of bone names, same order as axis 0 of tpose_zup.
+    """
+    data = read_bvh(bvh_file)
+    J = len(data.parents)
+    identity_quats = np.zeros((1, J, 4), dtype=np.float32)
+    identity_quats[..., 0] = 1.0          # w=1 → identity (wxyz convention)
+    if pose_override:
+        for bone_name, q_wxyz in pose_override.items():
+            if bone_name in data.bones:
+                idx = data.bones.index(bone_name)
+                identity_quats[0, idx] = q_wxyz
+    tpose_lpos = data.offsets[np.newaxis]  # (1, J, 3)
+    _, tpose_gpos = quat_fk(identity_quats, tpose_lpos, data.parents)
+    rotation_matrix = np.array([[1, 0, 0], [0, 0, -1], [0, 1, 0]], dtype=np.float32)
+    tpose_zup = (tpose_gpos[0] @ rotation_matrix.T / 100.0).astype(np.float32)
+    return tpose_zup, data.bones
 
 
 # ===================================================================== #
