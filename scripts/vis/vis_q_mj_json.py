@@ -126,7 +126,7 @@ def main(cfg : DictConfig) -> None:
         # ----------------------------------------------------------------- #
         #  Single file mode (backward compatible)
         # ----------------------------------------------------------------- #
-        motion_file = f"output/{cfg.robot.humanoid_type}/v1/singles/{motion_name}.json"
+        motion_file = motion_name if motion_name.endswith(".json") else motion_name + ".json"
         motion_file_abs = motion_file if os.path.isabs(motion_file) \
                           else os.path.join(orig_cwd, motion_file)
         print(motion_file_abs)

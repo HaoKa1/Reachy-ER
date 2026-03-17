@@ -42,15 +42,20 @@ real_traj: False
 bvh_file: null       # single BVH file path
 bvh_dir: null        # batch mode: directory containing .bvh files
 bvh_format: auto
-ref_frame: 0
+bvh_joint_mapping: "phc/data/cfg/bvh_joint_mapping.yaml"  # SMPL→BVH joint name mapping
 train_iterations: 3000
-vis: false
-shape_json: null
+vis: true
 motion_fps: 50
 fitting_iterations: 500
+vel_weight: 0.005       # velocity penalty weight for motion fitting
 motion_name: null    # single JSON motion name (file stem)
 motion_dir: null     # batch vis mode: directory containing .json motion files
 output: null
+
+# Pipeline parameters
+robot_vis: null      # override vis robot config name (default: strip _fitting from robot)
+force_shape: false   # skip shape fitting if per-BVH shape JSON already exists
+num_workers: 10      # fit_batch.py parallel worker count
 
 hydra:
   job:

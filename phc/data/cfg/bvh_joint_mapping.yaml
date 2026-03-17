@@ -1,0 +1,92 @@
+# SMPL joint name --> BVH joint name mapping
+# Used by fit_bvh_shape_json_aniso.py and fit_bvh_motion_json_aniso.py
+#
+# fixed:   exact 1:1 mapping; the BVH file must contain this joint name
+# dynamic: ordered candidate list; the first name found in the BVH file wins
+#          This handles BVH files with different naming conventions or
+#          pre-processed joints (e.g. LeftFootMod added by the GMR pipeline)
+#
+# IMPORTANT: dynamic entries only affect which BVH joint position is read.
+#   The smpl_parent chain topology always operates on SMPL names (below),
+#   so adding/removing BVH name candidates does NOT break chain traversal.
+
+fixed:
+  Pelvis:     "Hips"
+  L_Hip:      "LeftUpLeg"
+  R_Hip:      "RightUpLeg"
+  L_Knee:     "LeftLeg"
+  R_Knee:     "RightLeg"
+  L_Shoulder: "LeftArm"
+  R_Shoulder: "RightArm"
+  L_Elbow:    "LeftForeArm"
+  R_Elbow:    "RightForeArm"
+  L_Hand:     "LeftHand"
+  R_Hand:     "RightHand"
+  Head:       "Head"
+
+dynamic:
+  # Ankle: some BVH pipelines add a corrected foot marker "LeftFootMod";
+  # fall back to the standard "LeftFoot" for unprocessed files.
+  # SMPL parent: L_Ankle <- L_Knee, R_Ankle <- R_Knee
+  L_Ankle: ["LeftFootMod", "LeftFoot"]
+  R_Ankle: ["RightFootMod", "RightFoot"]
+
+  # Chest: standard BVH hierarchies vary in spine joint count.
+  # Typical BVH spine chain: Hips → Spine → Spine1 → Spine2
+  # so BVH Spine2 (3rd spinal bone) ≈ SMPL Chest.
+  # SMPL parent: Chest <- Spine3 <- Spine2 <- Spine1 <- Pelvis
+  # (intermediate nodes are traversed automatically if absent from joint_matches)
+  Chest:   ["Spine2", "Spine3", "Chest", "Spine1"]
+
+  # Toe: different BVH exporters use different naming conventions.
+  # SMPL parent: L_Toe <- L_Ankle, R_Toe <- R_Ankle
+  L_Toe:   ["LeftToe", "LeftToeBase", "LeftToeEnd"]
+  R_Toe:   ["RightToe", "RightToeBase", "RightToeEnd"]
+
+
+# ---------------------------------------------------------------------------
+# SMPL skeleton parent hierarchy
+# Used by _build_parent_idx() for anisotropic chain scaling.
+#
+# Rules:
+#   - Pelvis has no entry (it is always the root, index -1)
+#   - Intermediate nodes (Spine1, Spine2, Spine3, L_Collar, R_Collar, etc.)
+#     must be listed even if they never appear in a robot's joint_matches,
+#     so that chain traversal can skip over them to find the nearest
+#     ancestor that IS in joint_matches.
+#   - L_Toe / R_Toe parent is L_Ankle / R_Ankle (not L_Foot / R_Foot),
+#     consistent with the SMPL topology.
+# ---------------------------------------------------------------------------
+smpl_parent:
+  # ── Lower body ──────────────────────────────────────────────────────────
+  L_Hip:      "Pelvis"
+  R_Hip:      "Pelvis"
+  L_Knee:     "L_Hip"
+  R_Knee:     "R_Hip"
+  L_Ankle:    "L_Knee"
+  R_Ankle:    "R_Knee"
+  L_Foot:     "L_Ankle"     # intermediate; not used by current robots
+  R_Foot:     "R_Ankle"     # intermediate; not used by current robots
+  L_Toe:      "L_Ankle"     # toe attaches to ankle, not foot
+  R_Toe:      "R_Ankle"
+
+  # ── Spine ───────────────────────────────────────────────────────────────
+  Torso:      "Pelvis"      # alternate spine root; not used by current robots
+  Spine1:     "Pelvis"      # lower spine
+  Spine2:     "Spine1"      # mid spine
+  Spine3:     "Spine2"      # upper spine
+  Chest:      "Spine3"      # maps to BVH Spine2 typically (see dynamic above)
+  Neck:       "Chest"
+  Head:       "Neck"
+
+  # ── Upper body ──────────────────────────────────────────────────────────
+  L_Collar:   "Chest"       # intermediate; not used by current robots
+  R_Collar:   "Chest"       # intermediate; not used by current robots
+  L_Shoulder: "L_Collar"
+  R_Shoulder: "R_Collar"
+  L_Elbow:    "L_Shoulder"
+  R_Elbow:    "R_Shoulder"
+  L_Wrist:    "L_Elbow"     # intermediate; not used by current robots
+  R_Wrist:    "R_Elbow"     # intermediate; not used by current robots
+  L_Hand:     "L_Wrist"
+  R_Hand:     "R_Wrist"

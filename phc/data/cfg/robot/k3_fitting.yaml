@@ -42,20 +42,20 @@ asset:
   urdfFileName: "phc/data/assets/robot/k3/k3.xml"
 
 extend_config:
-#  - joint_name: "left_hand_link"
-#    parent_name: "left_wrist_pitch_link"
-#    pos: [ 0.2, 0.0, 0.0 ]
-#    rot: [ 1.0, 0.0, 0.0, 0.0 ]
-#
-#  - joint_name: "right_hand_link"
-#    parent_name: "right_wrist_pitch_link"
-#    pos: [ 0.2, 0.0, 0.0 ]
-#    rot: [ 1.0, 0.0, 0.0, 0.0 ]
+  - joint_name: "left_hand_link"
+    parent_name: "left_wrist_pitch_link"
+    pos: [ 0.2, 0.0, 0.0 ]
+    rot: [ 1.0, 0.0, 0.0, 0.0 ]
 
-  # - joint_name: "head_link"
-  #   parent_name: "body"
-  #   pos: [ 0.0, 0.0, 0.6 ]
-  #   rot: [ 1.0, 0.0, 0.0, 0.0 ]
+  - joint_name: "right_hand_link"
+    parent_name: "right_wrist_pitch_link"
+    pos: [ 0.2, 0.0, 0.0 ]
+    rot: [ 1.0, 0.0, 0.0, 0.0 ]
+
+  - joint_name: "head_link"
+    parent_name: "body"
+    pos: [ 0.0, 0.0, 0.6 ]
+    rot: [ 1.0, 0.0, 0.0, 0.0 ]
 
 joint_matches:
   - [ "base_link", "Pelvis" ]

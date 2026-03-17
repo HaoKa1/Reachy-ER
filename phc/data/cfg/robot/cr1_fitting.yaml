@@ -50,7 +50,7 @@ extend_config:
     rot: [1.0, 0.0, 0.0, 0.0]
 
 joint_matches:
-  - [ "waist_z_link", "Pelvis" ]
+  - [ "base_link", "Pelvis" ]
   - [ "left_hip_y_link", "L_Hip" ]
   - [ "left_knee_link", "L_Knee" ]
   - [ "left_ankle_x_link", "L_Ankle" ]

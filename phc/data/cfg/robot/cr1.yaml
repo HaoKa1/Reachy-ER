@@ -23,11 +23,7 @@ real_weight: True
 real_weight_porpotion_capsules: True
 real_weight_porpotion_boxes: True
 
-# motion_file: "/home/ubuntu/deep_robotics/PHC/output/cr1/v1/singles/0-07_08_poses.pkl"
-# motion_file: "/home/ubuntu/deep_robotics/PHC/output/cr1/v1/singles/0-Desk1-preprocessed_poses.pkl"
-# motion_file: "/home/ubuntu/deep_robotics/PHC/output/cr1/v1/singles/0-jump-preprocessed_poses.pkl"
-motion_file: "/home/ubuntu/deep_robotics/PHC/output/cr1/v1/singles/0-walk_wyw1-yiwen_wang.pkl"
-# motion_file: "/home/ubuntu/deep_robotics/PHC/output/cr1/v1/singles/0-forward_kick.pkl"
+# motion_file: "output/cr1/v1/singles/0-walk_wyw1-yiwen_wang.pkl"
 
 body_names: ['base_link', 
              'left_hip_y_link', 'left_hip_x_link', 'left_hip_z_link', 'left_knee_link', 'left_ankle_y_link', 'left_ankle_x_link',
@@ -37,11 +33,9 @@ body_names: ['base_link',
              'right_shoulder_y_link', 'right_shoulder_x_link', 'right_shoulder_z_link', 'right_elbow_link']
 
 asset:
-  assetRoot: ""
-  # assetFileName: "/home/ubuntu/deep_robotics/PHC/phc/data/assets/robot/cr1b1motion_capture/CR1-PRO-B1-motioncapture.xml"
-  # urdfFileName: "/home/ubuntu/deep_robotics/PHC/phc/data/assets/robot/cr1b1motion_capture/CR1-PRO-B1-motioncapture.urdf"
-  assetFileName: "/home/ubuntu/deep_robotics/PHC/phc/data/assets/robot/cr1b1pro/CR1-PRO-B1.xml"
-  urdfFileName: "/home/ubuntu/deep_robotics/PHC/phc/data/assets/robot/cr1b1pro/CR1-PRO-B1.urdf"
+  assetRoot: "./"
+  assetFileName: "phc/data/assets/robot/cr1b1pro/CR1-PRO-B1.xml"
+  urdfFileName: "phc/data/assets/robot/cr1b1pro/CR1-PRO-B1.urdf"
   
 
 extend_config:

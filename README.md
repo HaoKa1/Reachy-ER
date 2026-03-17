@@ -1,58 +1,108 @@
 # simple-PHC：BVH → 机器人关节角重定向工具
 
-本项目基于 [PHC](https://github.com/ZhengyiLuo/PHC) 精简而来，保留并扩展了 **BVH 动捕数据 → 机器人关节角** 的离线重定向功能。
-
-- **BVH 数据输入**：解析逻辑参考 [GMR](https://github.com/microsoft/GMR)（`lafan_vendor` BVH 解析器）
-- **重定向方法**：梯度下降优化，参考 PHC 的 `fit_smpl_motion.py` 改写为纯 BVH 输入
-- **无需 SMPL / Isaac Gym**：完全基于 MuJoCo FK，无神经体模型依赖
-
-原始项目文档见 [README.MD](README.MD)，机器人配置 YAML 编写说明见 [docs/retargeting.md](docs/retargeting.md)。
+本项目基于 [PHC](https://github.com/ZhengyiLuo/PHC) 和 [GMR](https://github.com/YanjieZe/GMR) 改写，提供从 **BVH 动捕数据到机器人关节角序列**的离线重定向功能，无需 SMPL 体型模型或 Isaac Gym。
 
 ---
 
-## 1. 项目结构
+## 移植来源与差异
+
+### 来自 PHC
+
+| 移植内容 | 说明 |
+|---------|------|
+| `phc/utils/torch_humanoid_batch.py` | 机器人 FK 批处理模型，完整保留 |
+| 机器人配置格式（`*_fitting.yaml`）| `joint_matches / extend_config / smpl_pose_modifier` 格式完全兼容 PHC |
+| Adam 梯度优化流程 | 优化器设置（lr=0.02）、损失函数、迭代策略均参考 `fit_smpl_motion.py` |
+| 后处理 | 高斯平滑（kernel=5, σ=0.75）、关节限位钳制、脚部接触检测 |
+| Hydra 配置系统 | `phc/data/cfg/config.yaml` 及 CLI 覆盖机制 |
+
+**与 PHC 的差异：**
+
+| PHC | simple-PHC |
+|-----|-----------|
+| 输入：AMASS `.pkl`（SMPL 位姿参数）| 输入：BVH 文件（直接动捕数据）|
+| 形体拟合：优化 SMPL β 体型参数（10维）| 形体拟合：优化各向异性缩放 + 关节偏移，每个 BVH 文件独立拟合 |
+| 参考关节位置：`SMPL(pose_aa, β)` 每帧前向计算 | 参考关节位置：BVH 关节位置经 chain_aniso 静态变换 |
+| 输出：`.pkl` | 输出：`.json` |
+| 依赖 Isaac Gym 物理仿真 + RL | 仅 MuJoCo FK，无物理仿真 |
+
+### 来自 GMR
+
+| 移植内容 | 说明 |
+|---------|------|
+| `phc/utils/bvh_utils.py` | 融合移植自 GMR 的 `lafan_vendor/extract.py`、`lafan_vendor/utils.py`、`utils/lafan1.py` |
+| BVH 解析流程 | `read_bvh()` + `quat_fk()`，欧拉角→四元数、四元数连续性修复均一致 |
+| 坐标系转换 | Y-up → Z-up、厘米 → 米 |
+| 虚拟关节构造 | `LeftFootMod / RightFootMod`（脚踝 + 脚趾朝向合成） |
+
+**与 GMR 的差异：**
+
+| GMR | simple-PHC |
+|-----|-----------|
+| 形体处理：`human_scale_table` 固定分段系数 | 形体拟合：Adam 优化各向异性缩放参数 |
+| 重定向：mink IK 逐帧求解（实时 60 FPS）| 重定向：Adam 全序列优化（离线，精度更高）|
+| 支持 FBX / Xsens / OptiTrack | 仅支持 LAFAN1 / Nokov BVH |
+
+---
+
+## 更新日志
+
+| 日期 | 内容 |
+|------|------|
+| 2026-03-17 | 形体拟合改为 per-BVH（每文件独立拟合，存入 `shape/`）；新增 `fit_batch.py` 批量流水线；`fit_run_vis.py` 替代 `fit_run.py`；输出目录 `v1_aniso/singles/` 统一改为 `motion/` |
+| 2026-03-17 | SMPL→BVH 映射与父链拓扑迁移至 `bvh_joint_mapping.yaml`；chain_aniso 根节点去除 offset；新增 `vel_weight=0.005`，offset 正则 0.005，local_scale 体积守恒约束 |
+| 2026-03-16 | 新增各向异性形体拟合（`local_scale K×3` + `joint_offset K×3`）和动作拟合 |
+| 2026-03-13 | `vis_q_mj_json.py` 支持 `motion_dir` 目录模式，T 键循环切换 |
+
+---
+
+## 项目结构
 
 ```
 simple-PHC/
 ├── scripts/
+│   ├── fit_run_vis.py                        # 单文件流水线（shape→motion→可视化）
+│   ├── fit_batch.py                          # 批量流水线（多文件，无可视化）
 │   ├── data_process/
-│   │   ├── fit_bvh_shape_json.py   # 第1步：体型拟合（Scale）
-│   │   └── fit_bvh_motion_json.py  # 第2步：动作拟合（DOF），支持单文件/批量多进程
+│   │   ├── fit_bvh_shape_json_aniso.py       # 形体拟合（单文件）
+│   │   └── fit_bvh_motion_json_aniso.py      # 动作拟合（单文件）
 │   └── vis/
-│       └── vis_q_mj_json.py        # MuJoCo 可视化，支持单文件/目录多动作切换
+│       └── vis_q_mj_json.py                  # MuJoCo 可视化
 ├── phc/
 │   ├── utils/
-│   │   ├── torch_humanoid_batch.py # 核心 FK 批处理模型（来自 PHC）
-│   │   ├── bvh_utils.py            # BVH 解析 + 正向运动学（来自 GMR）
-│   │   └── rotation_conversions.py # 旋转表示转换
+│   │   ├── torch_humanoid_batch.py           # 机器人 FK 批处理模型（来自 PHC）
+│   │   ├── bvh_utils.py                      # BVH 解析 + 正向运动学（来自 GMR）
+│   │   └── rotation_conversions.py           # 旋转表示转换
 │   └── data/
 │       ├── cfg/
-│       │   ├── config.yaml         # Hydra 根配置
-│       │   └── robot/              # 机器人配置 YAML（*_fitting.yaml）
-│       └── assets/robot/           # 机器人 MJCF + Mesh 文件
-├── data/bvh/                       # 输入 BVH 文件（按动作类别分子目录）
-├── output/                         # 所有输出（体型 JSON、动作 JSON）
+│       │   ├── config.yaml                   # Hydra 根配置
+│       │   ├── bvh_joint_mapping.yaml         # SMPL→BVH 关节名映射 + SMPL 父链拓扑
+│       │   └── robot/                        # 机器人配置 YAML（*_fitting.yaml）
+│       └── assets/robot/                     # 机器人 MJCF + Mesh 文件
+├── data/bvh/                                 # 输入 BVH 文件（按动作类别分子目录）
+├── output/
+│   └── <robot_type>/
+│       ├── shape/                            # 每个 BVH 独立形体 JSON
+│       │   └── {bvh_stem}_shape.json
+│       └── motion/                           # 动作拟合结果
+│           └── {bvh_stem}.json
 ├── docs/retargeting.md
 └── requirement.txt
 ```
 
 ---
 
-## 2. 环境安装
+## 环境安装
 
 ```bash
-conda create -n phc python=3.10
+conda create -n phc python=3.11
 conda activate phc
 ```
 
 安装 PyTorch（根据 GPU 和驱动选择版本，见 [PyTorch 官网](https://pytorch.org/get-started/locally/)）：
 
 ```bash
-# Linux x86（CPU / CUDA）
 pip3 install torch torchvision
-
-# Linux Aarch64
-pip3 install torch torchvision --index-url https://download.pytorch.org/whl/cu128
 ```
 
 安装其余依赖：
@@ -63,201 +113,239 @@ pip install -r requirement.txt
 
 ---
 
-## 3. 使用流程
+## 形体拟合原理
 
-重定向分为两步，均需在 `simple-PHC/` 目录下运行。
+**目标**：确定 BVH 骨骼尺寸到机器人骨骼尺寸的映射，为动作拟合提供尺度先验。
 
-### 3.1 第1步：体型拟合
+**输入**：BVH 文件的 T-pose 骨骼层级（`HIERARCHY OFFSET` 字段）+ 机器人 MJCF。
 
-用 BVH 的 T-pose 骨骼层级优化机器人的全局和各关节缩放系数，**每个机器人只需运行一次**。
+**优化变量（Adam，3000 迭代）**：
 
-```bash
-# Unitree G1
-python scripts/data_process/fit_bvh_shape_json.py \
-    robot=unitree_g1_fitting \
-    bvh_file=data/bvh/dance_martial_art/disco1-dance.bvh
+- `root_scale`（标量）：BVH 根节点位置的全局缩放，代表整体身高比例
+- `local_scale_3d`（K×3）：每根骨骼在 X/Y/Z 三个轴独立的缩放系数
+- `joint_offset`（K×3）：非根关节的结构性位置偏移
 
-# Unitree H1
-python scripts/data_process/fit_bvh_shape_json.py \
-    robot=unitree_h1_fitting \
-    bvh_file=data/bvh/dance_martial_art/disco1-dance.bvh
+**链式计算公式（chain_aniso）**：
 
-# CR1B1PRO
-python scripts/data_process/fit_bvh_shape_json.py \
-    robot=cr1_fitting \
-    bvh_file=data/bvh/dance_martial_art/disco1-dance.bvh
+```
+根关节：  scaled[i] = bvh_pos[i] * root_scale
+子关节：  scaled[i] = scaled[parent] + (bvh_pos[i] - bvh_pos[parent]) * scale_3d[i] + offset[i]
 ```
 
-输出：`output/<robot_type>/shape_optimized.json`
+根关节仅做全局缩放，不叠加 offset，确保 `root_scale` 在动作拟合中能纯粹代表轨迹缩放比例。
+
+**损失函数**：
+
+```
+L = ||robot_FK_joints - chain_aniso(BVH)||²
+  + 0.01  * (root_scale - 1)²           # root_scale 接近 1
+  + 0.005 * ||offset||²                  # offset 尽量小
+  + 0.01  * ||mean(log(scale_3d))||²     # 体积守恒（各轴几何平均 ≈ 1）
+```
+
+**输出**：`output/<robot_type>/shape/{bvh_stem}_shape.json`（每个 BVH 文件独立）
 
 ---
 
-### 3.2 第2步：动作拟合
+## 动作拟合原理
 
-以体型 JSON 为基础，逐帧优化机器人关节角（DOF），使 FK 关节位置对齐 BVH 参考关节。
+**目标**：将 BVH 每帧的骨骼位姿转换为机器人的 DOF 关节角序列。
 
-#### 单文件模式
+**输入**：BVH 文件（所有帧）+ 对应的形体拟合 JSON（自动按 BVH stem 推导路径）。
 
-```bash
-# Unitree G1，单个 BVH
-python scripts/data_process/fit_bvh_motion_json.py \
-    robot=unitree_g1_fitting \
-    bvh_file=data/bvh/dance_martial_art/disco1-dance.bvh \
-    shape_json=output/g1/shape_optimized.json
+**参考关节位置**：用形体拟合结果对 BVH 每帧关节位置做 chain_aniso 批量变换，得到 `(N, K, 3)` 参考目标。
+
+**优化变量（Adam，lr=0.02，500 迭代/帧）**：
+- `dof_pos_new`（N × num_dof）、`root_rot_new`（N × 3）、`root_pos_offset`（1 × 3）
+
+**损失函数**：
+
+```
+L = ||robot_FK_joints - chain_aniso(BVH)|| + 0.01*||DOF||² + vel_weight*||ΔDOF/dt||²
 ```
 
-输出：`output/g1/v1/singles/disco1-dance.json`
+**后处理**：高斯平滑 → 关节限位钳制 → `mesh_fk` 落地对齐
 
-#### 批量模式（多文件 + 最多30进程并行）
-
-```bash
-# 处理整个目录下的所有 .bvh 文件（自动启动 min(30, 文件数) 个进程）
-python scripts/data_process/fit_bvh_motion_json.py \
-    robot=unitree_g1_fitting \
-    bvh_dir=data/bvh/dance_martial_art \
-    shape_json=output/g1/shape_optimized.json
-
-# CR1B1PRO 批量
-python scripts/data_process/fit_bvh_motion_json.py \
-    robot=cr1_fitting \
-    bvh_dir=data/bvh/dance_martial_art \
-    shape_json=output/cr1/shape_optimized.json
-```
-
-输出：`output/<robot_type>/v1/singles/<bvh_stem>.json`（每个 BVH 文件对应一个 JSON）
+**输出**：`output/<robot_type>/motion/{bvh_stem}.json`
 
 ---
 
-### 3.3 第3步：MuJoCo 可视化
+## 使用流程
 
-> **注意**：可视化时 `robot=` 使用**不带 `_fitting` 后缀**的机器人名。
+所有命令均在 `simple-PHC/` 目录下运行。
 
-#### 单文件模式
+### 单文件流水线（含可视化）
 
 ```bash
-# Unitree G1
-python scripts/vis/vis_q_mj_json.py \
-    robot=unitree_g1 \
-    motion_name=disco1-dance
-
-# CR1B1PRO
-python scripts/vis/vis_q_mj_json.py \
-    robot=cr1 \
-    motion_name=disco1-dance
+python scripts/fit_run_vis.py \
+    robot=unitree_g1_fitting \
+    bvh_file=data/bvh/dance_martial_art/disco1-dance.bvh
 ```
 
-#### 多动作目录模式（T 键切换）
+形体 JSON 已存在时自动跳过形体拟合（增量处理）。
+
+| 参数 | 默认值 | 说明 |
+|------|--------|------|
+| `force_shape` | `false` | 强制重新运行形体拟合 |
+| `robot_vis` | 自动 | 可视化机器人配置名（默认去掉 `_fitting` 后缀）|
+| `vis` | `true` | `false` 时跳过可视化 |
+
+---
+
+### 批量流水线（无可视化）
 
 ```bash
-# 加载目录下所有 JSON，T 键在动作间循环切换
+python scripts/fit_batch.py \
+    robot=unitree_g1_fitting \
+    bvh_dir=data/bvh/dance_martial_art/
+```
+
+| 参数 | 默认值 | 说明 |
+|------|--------|------|
+| `num_workers` | `10` | 并行进程数 |
+| `force_shape` | `false` | 强制重新运行形体拟合 |
+
+---
+
+### 单独运行形体拟合
+
+```bash
+python scripts/data_process/fit_bvh_shape_json_aniso.py \
+    robot=unitree_g1_fitting \
+    bvh_file=data/bvh/dance_martial_art/disco1-dance.bvh
+```
+
+| 参数 | 默认值 | 说明 |
+|------|--------|------|
+| `train_iterations` | `3000` | Adam 迭代次数 |
+| `vis` | `true` | 拟合后显示 3D 骨骼对比图及各关节误差 |
+| `output` | 自动 | 自定义输出路径（默认 `output/{robot_type}/shape/{bvh_stem}_shape.json`）|
+
+输出：`output/<robot_type>/shape/<bvh_stem>_shape.json`
+
+---
+
+### 单独运行动作拟合
+
+需先对同一 BVH 文件运行形体拟合，shape JSON 路径自动推导（无需手动传入）。
+
+```bash
+python scripts/data_process/fit_bvh_motion_json_aniso.py \
+    robot=unitree_g1_fitting \
+    bvh_file=data/bvh/dance_martial_art/disco1-dance.bvh
+```
+
+| 参数 | 默认值 | 说明 |
+|------|--------|------|
+| `fitting_iterations` | `500` | Adam 迭代次数 |
+| `vel_weight` | `0.005` | 关节角速度惩罚权重 |
+| `motion_fps` | `50` | 帧率（用于速度惩罚，应与 BVH 一致）|
+| `output` | 自动 | 自定义输出目录（默认 `output/{robot_type}/motion/`）|
+
+输出：`output/<robot_type>/motion/<bvh_stem>.json`
+
+---
+
+### MuJoCo 可视化
+
+> `robot=` 使用**不带 `_fitting` 后缀**的配置名。
+
+#### 单文件
+
+```bash
 python scripts/vis/vis_q_mj_json.py \
     robot=unitree_g1 \
-    motion_dir=output/g1/v1/singles
+    motion_name=output/g1/motion/disco1-dance
+```
 
+#### 目录模式（T 键切换多条动作）
+
+```bash
 python scripts/vis/vis_q_mj_json.py \
-    robot=cr1 \
-    motion_dir=output/cr1/v1/singles
+    robot=unitree_g1 \
+    motion_dir=output/g1/motion/
 ```
 
 #### 键盘控制
 
 | 键 | 功能 |
 |----|------|
-| `T` | 切换到下一条动作（末尾自动循环到第一条，同时 rewind） |
+| `T` | 切换下一条动作（末尾自动循环，自动 rewind）|
 | `R` | 当前动作 rewind 到第 0 帧 |
 | `Space` | 暂停 / 继续 |
 
 ---
 
-## 4. 参数说明
+## BVH→机器人关节映射
 
-所有参数在 `phc/data/cfg/config.yaml` 中声明，可直接在命令行覆盖（Hydra 语法）。
+SMPL 到 BVH 的关节名映射与 SMPL 父链拓扑统一定义在 `phc/data/cfg/bvh_joint_mapping.yaml`，两个拟合脚本共用。
 
-### 体型拟合（fit_bvh_shape_json.py）
+| 节 | 说明 |
+|----|------|
+| `fixed` | 1:1 精确映射 |
+| `dynamic` | 候选列表，取 BVH 中第一个匹配名称；处理不同导出工具的命名差异 |
+| `smpl_parent` | SMPL 骨骼父链拓扑，用于 chain_aniso 链式遍历 |
 
-| 参数 | 默认值 | 说明 |
-|------|--------|------|
-| `robot` | `smpl_humanoid` | 机器人配置名（`phc/data/cfg/robot/` 下的 YAML 文件名，不含后缀）|
-| `bvh_file` | `null` | BVH 文件路径（必填）|
-| `bvh_format` | `auto` | BVH 格式：`auto`（自动）/ `lafan1` / `nokov` |
-| `ref_frame` | `0` | 用于提取 T-pose 的参考帧 |
-| `train_iterations` | `3000` | 体型拟合迭代次数 |
-| `vis` | `false` | 拟合完成后显示 3D 对比图 |
-| `output` | `null` | 自定义输出路径（默认 `output/<robot_type>/shape_optimized.json`）|
-
-### 动作拟合（fit_bvh_motion_json.py）
-
-| 参数 | 默认值 | 说明 |
-|------|--------|------|
-| `robot` | `smpl_humanoid` | 机器人配置名 |
-| `bvh_file` | `null` | 单文件模式：BVH 文件路径 |
-| `bvh_dir` | `null` | 批量模式：包含 `.bvh` 文件的目录（与 `bvh_file` 二选一）|
-| `bvh_format` | `auto` | BVH 格式 |
-| `shape_json` | `null` | 体型拟合输出的 JSON 路径 |
-| `fitting_iterations` | `500` | 每帧动作拟合迭代次数 |
-| `output` | `null` | 自定义输出目录（批量模式下每个文件存为 `<output>/<stem>.json`）|
-
-### 可视化（vis_q_mj_json.py）
-
-| 参数 | 默认值 | 说明 |
-|------|--------|------|
-| `robot` | `smpl_humanoid` | 机器人配置名（**不带 `_fitting` 后缀**）|
-| `motion_name` | `null` | 单文件模式：JSON 文件名（不含后缀），路径为 `output/<robot_type>/v1/singles/<name>.json` |
-| `motion_dir` | `null` | 目录模式：包含 `.json` 动作文件的目录（与 `motion_name` 二选一）|
+动态映射示例：`L_Ankle → ["LeftFootMod", "LeftFoot"]`；`Chest → ["Spine2", "Spine3", "Chest", "Spine1"]`。
 
 ---
 
-## 5. 输出文件格式
+## 输出文件格式
 
-### 体型 JSON（shape_optimized.json）
+### 形体 JSON（`{bvh_stem}_shape.json`）
 
 ```json
 {
   "root_scale": 0.972,
   "local_scale": {
-    "left_knee_link": 0.981,
-    "right_knee_link": 0.983,
-    ...
-  }
+    "left_knee_link": [0.981, 1.023, 0.955]
+  },
+  "joint_offset": {
+    "left_hip_yaw_link": [0.0, 0.0, -0.032]
+  },
+  "scale_type": "anisotropic_3d_with_offset",
+  "robot_type": "g1"
 }
 ```
 
-### 动作 JSON（`<name>.json`）
+### 动作 JSON（`{bvh_stem}.json`）
 
 ```json
 {
   "fps": 50,
   "robot_type": "g1",
   "num_frames": 300,
-  "dof_names": ["left_hip_pitch_joint", ...],
-  "bvh_joint_names": ["LeftUpLeg", ...],
-  "root_trans_offset": [[x, y, z], ...],
-  "dof": [[...], ...],
-  "root_rot": [[x, y, z, w], ...],
-  "bvh_joints": [...],
-  "local_body_pos": [...],
-  "contact_mask": [[left, right], ...]
+  "dof_names": ["left_hip_pitch_joint", "..."],
+  "bvh_joint_names": ["LeftUpLeg", "..."],
+  "root_trans_offset": [[x, y, z], "..."],
+  "dof": [[d0, d1, "..."], "..."],
+  "root_rot": [[x, y, z, w], "..."],
+  "bvh_joints": [[...], "..."],
+  "local_body_pos": [[...], "..."],
+  "contact_mask": [[left, right], "..."]
 }
 ```
 
 ---
 
-## 6. 机器人配置
+## 机器人配置
 
-机器人配置 YAML 位于 `phc/data/cfg/robot/`，`*_fitting.yaml` 用于重定向，对应无后缀版本用于可视化：
-
-| 拟合配置（`robot=`） | 可视化配置（`robot=`）| 机器人 |
-|---------------------|----------------------|--------|
+| 形体/动作拟合（`robot=`）| 可视化（`robot=`）| 机器人 |
+|--------------------------|------------------|--------|
 | `unitree_g1_fitting` | `unitree_g1` | Unitree G1 |
 | `unitree_h1_fitting` | `unitree_h1` | Unitree H1 |
 | `cr1_fitting` | `cr1` | CR1B1PRO |
+| `cr2_fitting` | `cr2` | CR2 |
+| `k3_fitting` | `k3` | K3 |
 
-新增机器人需编写 `*_fitting.yaml`，配置 `joint_matches`（关节映射）、`extend_config`（虚拟关节）和 `smpl_pose_modifier`（T-pose 对齐），详见 [docs/retargeting.md](docs/retargeting.md)。
+`*_fitting.yaml` 与 `*.yaml` 的主要区别：拟合配置关闭自碰撞检测（`has_self_collision: False`）并在 `extend_config` / `joint_matches` 中额外定义脚趾虚拟关节。
+
+新增机器人需在 `phc/data/cfg/robot/` 下编写 `<robot>_fitting.yaml`，配置 `joint_matches`、`extend_config` 和 `smpl_pose_modifier`，详见 [docs/retargeting.md](docs/retargeting.md)。
 
 ---
 
-## 7. BVH 数据下载
+## BVH 数据
 
 动捕数据存储在 [Google Drive](https://drive.google.com/drive/folders/1UdlRQps4_5M879j2A1xfPWHTx0tyoPfV?usp=sharing)，下载后放入 `data/bvh/` 目录。
 
-支持的 BVH 格式：`lafan1`、`nokov`（通过 `bvh_format=` 参数指定，默认 `auto` 自动检测）。
+支持的 BVH 格式：`lafan1`、`nokov`（默认 `bvh_format=auto` 自动检测）。
