@@ -167,6 +167,10 @@ def main(cfg : DictConfig) -> None:
     with mujoco.viewer.launch_passive(mj_model, mj_data, key_callback=key_call_back) as viewer:
         for _ in range(50):
             add_visual_capsule(viewer.user_scn, np.zeros(3), np.array([0.001, 0, 0]), 0.05, np.array([1, 0, 0, 1]))
+        # Ground coordinate axes at origin (static, never updated)
+        # add_visual_capsule(viewer.user_scn, np.zeros(3), np.array([1.0, 0, 0]),   0.01, np.array([1, 0, 0, 1]))  # X red
+        # add_visual_capsule(viewer.user_scn, np.zeros(3), np.array([0, 1.0, 0]),   0.01, np.array([0, 1, 0, 1]))  # Y green
+        # add_visual_capsule(viewer.user_scn, np.zeros(3), np.array([0, 0, 0.5]),   0.01, np.array([0, 0, 1, 1]))  # Z blue (half length)
         while viewer.is_running():
             step_start = time.time()
             curr_motion_key = motion_data_keys[motion_id]

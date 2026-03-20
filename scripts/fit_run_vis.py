@@ -52,7 +52,7 @@ def main(cfg: DictConfig) -> None:
     robot_type = cfg.robot.humanoid_type
     robot_cfg  = HydraConfig.get().runtime.choices.get("robot", "")
 
-    vis_robot = cfg.get("robot_vis") or robot_cfg.replace("_fitting", "")
+    vis_robot = cfg.get("robot_vis") or robot_cfg
 
     # ── Output paths (per-BVH shape JSON) ─────────────────────────────────
     shape_json  = os.path.join(orig_cwd, f"output/{robot_type}/shape/{bvh_stem}_shape.json")

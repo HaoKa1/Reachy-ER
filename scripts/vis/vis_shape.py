@@ -12,12 +12,12 @@ Per-joint errors are printed to the terminal and annotated on the plot.
 
 Usage:
     python scripts/vis/vis_shape_plt.py \\
-        robot=unitree_g1_fitting \\
+        robot=unitree_g1_fitting_nokov \\
         bvh_file=data/bvh/dance_martial_art/disco1-dance.bvh
 
     # Override the shape JSON path (default: output/{robot_type}/shape/{stem}_shape.json):
     python scripts/vis/vis_shape_plt.py \\
-        robot=unitree_g1_fitting \\
+        robot=unitree_g1_fitting_nokov \\
         bvh_file=data/bvh/dance_martial_art/disco1-dance.bvh \\
         shape_json=output/g1/shape/disco1-dance_shape.json
 """
@@ -96,8 +96,6 @@ def _build_pose_override(smpl_pose_modifier, smpl_to_bvh_mapping, available):
     pose_override = {}
     for mod in (smpl_pose_modifier or []):
         for smpl_name, aa_str in mod.items():
-            if smpl_name == "Pelvis":
-                continue
             if smpl_name not in smpl_to_bvh_mapping:
                 continue
             bvh_name = smpl_to_bvh_mapping[smpl_name]

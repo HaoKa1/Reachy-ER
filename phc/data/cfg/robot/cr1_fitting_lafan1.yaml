@@ -1,0 +1,86 @@
+humanoid_type: cr1
+bias_offset: False
+has_self_collision: True
+has_mesh: False
+has_jt_limit: True
+has_dof_subset: True
+has_upright_start: False
+has_smpl_pd_offset: False
+remove_toe: False
+motion_sym_loss: False
+sym_loss_coef: 1
+big_ankle: True
+
+has_shape_obs: false
+has_shape_obs_disc: false
+has_shape_variation: False
+
+masterfoot: False
+freeze_toe: false
+freeze_hand: False
+box_body: True
+real_weight: True
+real_weight_porpotion_capsules: True
+real_weight_porpotion_boxes: True
+
+body_names: ['base_link', 
+             'left_hip_y_link', 'left_hip_x_link', 'left_hip_z_link', 'left_knee_link', 'left_ankle_y_link', 'left_ankle_x_link',
+             'right_hip_y_link', 'right_hip_x_link', 'right_hip_z_link', 'right_knee_link', 'right_ankle_y_link', 'right_ankle_x_link', 
+             'waist_z_link', 'waist_x_link', 'body',
+             'left_shoulder_y_link', 'left_shoulder_x_link', 'left_shoulder_z_link', 'left_elbow_link',
+             'right_shoulder_y_link', 'right_shoulder_x_link', 'right_shoulder_z_link', 'right_elbow_link']
+
+asset:
+  assetRoot: "./"
+  assetFileName: "phc/data/assets/robot/cr1b1pro/CR1-PRO-B1.xml"
+  urdfFileName: "phc/data/assets/robot/cr1b1pro/CR1-PRO-B1.urdf"
+
+extend_config:
+  - joint_name: left_hand_link
+    parent_name: left_elbow_link
+    pos: [0.0, 0.0, -0.32]
+    rot: [1.0, 0.0, 0.0, 0.0]
+  - joint_name: right_hand_link
+    parent_name: right_elbow_link
+    pos: [0.0, 0.0, -0.32]
+    rot: [1.0, 0.0, 0.0, 0.0]
+  - joint_name: head_link
+    parent_name: body
+    pos: [-0.05, 0.0, 0.5]
+    rot: [1.0, 0.0, 0.0, 0.0]
+
+joint_matches:
+  - [ "base_link", "Pelvis" ]
+  - [ "left_hip_y_link", "L_Hip" ]
+  - [ "left_knee_link", "L_Knee" ]
+  - [ "left_ankle_x_link", "L_Ankle" ]
+  - [ "right_hip_y_link", "R_Hip" ]
+  - [ "right_knee_link", "R_Knee" ]
+  - [ "right_ankle_x_link", "R_Ankle" ]
+  - [ "left_shoulder_x_link", "L_Shoulder" ]
+  - [ "left_elbow_link", "L_Elbow" ]
+  - [ "left_hand_link", "L_Hand" ]
+  - [ "right_shoulder_x_link", "R_Shoulder" ]
+  - [ "right_elbow_link", "R_Elbow" ]
+  - [ "right_hand_link", "R_Hand" ]
+  - [ "head_link", "Head" ]
+
+smpl_pose_modifier:
+  # LAFAN1 rest pose: all spine/limb bones point in local +X (horizontal in Z-up).
+  # Each entry rotates the PARENT joint so that its bone points correctly:
+  #   Legs:        local +X → -Z (downward)  → [0, 0, -pi/2]
+  #   Spine/Neck:  local +X → +Y_yup = +Z_zup (upward) → [0, 0, +pi/2]
+  # NOTE: "Head" rotation only affects Head's own children (none), so to move
+  # the Head position upward, rotate its BVH parent "Neck" instead.
+  - L_Hip: "[0, 0, np.pi/2]"
+  - R_Hip: "[0, 0, np.pi/2]"
+  - Spine1: "[0, 0, -np.pi/2]"   # BVH Spine (first spine joint): one rotation propagates
+                                 # through the entire chain (Spine1→Spine2→Neck→Head),
+                                 # keeping all upward with only 6.6 deg residual tilt.
+  - Pelvis: "[np.pi, 0, 0]"
+  - L_Shoulder: "[0, 0, np.pi]"
+  - R_Shoulder: "[0, 0, np.pi]"
+  - L_Elbow: "[0, 0, -np.pi/2]"
+  - R_Elbow: "[0, 0, -np.pi/2]"
+  - L_Ankle: "[0, 0, -np.pi/2]"   # local +X → +X_zup (right-forward): toe in front of ankle
+  - R_Ankle: "[0, 0, -np.pi/2]"

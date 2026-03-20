@@ -14,7 +14,7 @@ scaled BVH reference, plus a velocity smoothness penalty.
 
 Usage (single file):
     python scripts/data_process/fit_bvh_motion_json_aniso.py \\
-        robot=unitree_g1_fitting \\
+        robot=unitree_g1_fitting_nokov \\
         bvh_file=data/bvh/example.bvh
 """
 
@@ -218,6 +218,7 @@ def process_motion(key_names, key_name_to_bvhs, cfg, orig_cwd):
     output_base = cfg.output
     vel_weight  = cfg.get("vel_weight", 0.005)
     motion_fps  = cfg.get("motion_fps", 50)
+    motion_lr   = cfg.get("motion_lr", 0.02)
 
     pbar = tqdm(key_names, desc="fitting", position=0)
     for data_key in pbar:
@@ -242,6 +243,7 @@ def process_motion(key_names, key_name_to_bvhs, cfg, orig_cwd):
                 output_base=output_base,
                 vel_weight=vel_weight,
                 motion_fps=motion_fps,
+                motion_lr=motion_lr,
             )
         except Exception as e:
             print(f"Error '{data_key}': {e}")
@@ -256,7 +258,7 @@ def _fit_single(
     parent_idx, topo_order,
     fitting_iterations, device,
     robot_humanoid_type, output_base,
-    vel_weight=0.005, motion_fps=50,
+    vel_weight=0.005, motion_fps=50, motion_lr=0.02,
 ):
     # ----------------------------------------------------------------- #
     #  Load per-BVH shape JSON
@@ -345,7 +347,7 @@ def _fit_single(
                                requires_grad=True)
     root_rot_new    = Variable(gt_root_rot.clone(),           requires_grad=True)
     root_pos_offset = Variable(torch.zeros(1, 3, device=device), requires_grad=True)
-    optimizer = torch.optim.Adam([dof_pos_new, root_rot_new, root_pos_offset], lr=0.02)
+    optimizer = torch.optim.Adam([dof_pos_new, root_rot_new, root_pos_offset], lr=motion_lr)
 
     kernel_size, sigma = 5, 0.75
     dt = 1.0 / float(motion_fps)

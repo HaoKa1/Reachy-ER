@@ -10,7 +10,7 @@ one BVH file and runs shape fitting → motion fitting sequentially for that fil
 
 Usage:
     python scripts/fit_batch.py \\
-        robot=unitree_g1_fitting \\
+        robot=unitree_g1_fitting_nokov \\
         bvh_dir=data/bvh/dance_martial_art/
 
 Optional overrides:

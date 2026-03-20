@@ -22,6 +22,7 @@ fixed:
   R_Elbow:    "RightForeArm"
   L_Hand:     "LeftHand"
   R_Hand:     "RightHand"
+  Neck:       "Neck"
   Head:       "Head"
 
 dynamic:
@@ -36,6 +37,7 @@ dynamic:
   # so BVH Spine2 (3rd spinal bone) ≈ SMPL Chest.
   # SMPL parent: Chest <- Spine3 <- Spine2 <- Spine1 <- Pelvis
   # (intermediate nodes are traversed automatically if absent from joint_matches)
+  Spine1:  ["Spine"]                          # first spine joint (for pose_override only)
   Chest:   ["Spine2", "Spine3", "Chest", "Spine1"]
 
   # Toe: different BVH exporters use different naming conventions.

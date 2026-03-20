@@ -47,6 +47,7 @@ train_iterations: 3000
 vis: true
 motion_fps: 50
 fitting_iterations: 500
+motion_lr: 0.02         # learning rate for motion fitting optimizer
 vel_weight: 0.005       # velocity penalty weight for motion fitting
 motion_name: null    # single JSON motion name (file stem)
 motion_dir: null     # batch vis mode: directory containing .json motion files

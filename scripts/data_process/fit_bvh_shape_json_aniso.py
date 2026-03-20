@@ -10,7 +10,7 @@ Extends fit_bvh_shape_json_chain.py:
 
 Usage:
     python scripts/data_process/fit_bvh_shape_json_aniso.py \\
-        robot=unitree_g1_fitting \\
+        robot=unitree_g1_fitting_nokov \\
         bvh_file=data/bvh/dance_martial_art/disco1-dance.bvh
 """
 
@@ -121,12 +121,9 @@ def _chain_scale_aniso(bvh_joints, root_scale, local_scale_3d, offset,
 
 
 def _build_pose_override(smpl_pose_modifier, smpl_to_bvh_mapping, available_joints):
-    _SMPL_ROOT_KEYS = {"Pelvis"}
     pose_override = {}
     for mod in (smpl_pose_modifier or []):
         for smpl_name, aa_str in mod.items():
-            if smpl_name in _SMPL_ROOT_KEYS:
-                continue
             if smpl_name not in smpl_to_bvh_mapping:
                 continue
             bvh_name = smpl_to_bvh_mapping[smpl_name]
@@ -180,9 +177,6 @@ def main(cfg: DictConfig) -> None:
 
     tpose_positions, bvh_bones = get_tpose_positions(bvh_file, pose_override=pose_override)
 
-    _R = np.array([[0, 1, 0], [-1, 0, 0], [0, 0, 1]], dtype=np.float32)
-    tpose_positions = tpose_positions @ _R
-
     bvh_joint_pick = [mapping[s] for s in smpl_joint_pick]
     bvh_joint_idx  = [bvh_bones.index(j) for j in bvh_joint_pick]
     bvh_joints     = torch.from_numpy(tpose_positions[bvh_joint_idx]).unsqueeze(0)  # (1,K,3)
@@ -223,17 +217,26 @@ def main(cfg: DictConfig) -> None:
     print(f"Analytical scale init (isotropic start):\n"
           f"  {[f'{scale_init[i,0].item():.4f}' for i in range(K)]}")
 
-    # Analytical offset init: residual between FK target and aniso-scaled BVH at init.
-    # This warm-starts offset so T-pose loss ≈ 0 from the very first iteration.
+    # Chain-aware offset init: compute each joint's offset using the ACTUAL parent
+    # predicted position (which already includes the parent's offset), not the
+    # zero-offset chain.  The naive formula (offset = fk_target - zero_chain) is wrong
+    # because parent offsets propagate down the chain, biasing every child joint and
+    # causing asymmetric convergence under the offset regulariser.
     with torch.no_grad():
-        fitted_at_init = _chain_scale_aniso(
-            bvh_joints, torch.ones(1, device=device), scale_init,
-            torch.zeros(K, 3, device=device), parent_idx, topo_order
-        )  # (1, K, 3)
         fk_target   = fk_positions[0, 0, robot_joint_pick_idx]  # (K, 3)
-        offset_init = fk_target - fitted_at_init[0]              # (K, 3)
+        offset_init = torch.zeros(K, 3, device=device)
+        predicted   = [None] * K
+        for i in topo_order:
+            pi = parent_idx[i]
+            if pi == -1:
+                predicted[i] = bvh_joints[0, i]          # root_scale = 1 at init
+            else:
+                bone_vec     = bvh_joints[0, i] - bvh_joints[0, pi]
+                pred_i       = predicted[pi] + bone_vec * scale_init[i]
+                offset_init[i] = fk_target[i] - pred_i
+                predicted[i]   = fk_target[i]             # child lands on target
 
-    print(f"Offset init (residual after aniso scale)  — max={offset_init.norm(dim=-1).max().item()*100:.1f} cm")
+    print(f"Offset init (chain-aware)  — max={offset_init.norm(dim=-1).max().item()*100:.1f} cm")
 
     # ----------------------------------------------------------------- #
     #  5. Optimise
