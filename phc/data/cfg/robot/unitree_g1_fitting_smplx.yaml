@@ -99,7 +99,7 @@ joint_matches:
 # collar/shoulder joints are similarly oriented in both representations.
 # Verify with:  vis=true  and adjust if the fitted arm position is off.
 smpl_pose_modifier:
-  - L_Shoulder: "[0, 0, -np.pi/2]"   # left arm: horizontal +X  ->  down -Y
-  - R_Shoulder: "[0, 0, np.pi/2]"    # right arm: horizontal -X ->  down -Y
+  - L_Shoulder: "[0, 0, -np.pi/3]"   # left arm: horizontal +X  ->  down -Y
+  - R_Shoulder: "[0, 0, np.pi/3]"    # right arm: horizontal -X ->  down -Y
   - L_Elbow: "[0, -np.pi/2, 0]"      # forearm alignment after shoulder rotation
   - R_Elbow: "[0, np.pi/2, 0]"

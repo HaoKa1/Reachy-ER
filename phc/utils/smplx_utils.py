@@ -34,25 +34,35 @@ from scipy.spatial.transform import Rotation as R
 from scipy.interpolate import interp1d
 from smplx.joint_names import JOINT_NAMES
 
-# Combined coordinate transform: SMPL-X (Y-up, facing +Z) -> robot (Z-up, facing +X)
+# ── Two separate coordinate transforms ──────────────────────────────────────
 #
-# SMPL-X native:  Y-up,  character faces +Z
-# BVH (Nokov):    Y-up,  character faces +X  -> R_yuptoz alone is sufficient
-# Robot:          Z-up,  character faces +X
+# 1. Motion data (load_smplx_frames / _build_frames)
+#    AMASS NPZ files store root_orient and trans in a Z-up world frame.
+#    Running SMPL-X forward kinematics with AMASS data therefore produces
+#    joint positions that are ALREADY in the Z-up robot coordinate system.
+#    No axis permutation is needed — the identity matrix is correct.
 #
-# This matrix simultaneously handles:
-#   1. Y-up -> Z-up:   old Y -> new Z,  old Z -> new -Y
-#   2. Facing +Z -> +X: old +Z -> new +X  (requires an extra +90 deg around Z vs BVH)
+#    Evidence: for AMASS locomotion, the pelvis Z ≈ 0.85 m (standing height,
+#    constant), while X and Y carry the horizontal trajectory.  Applying a
+#    non-trivial rotation here would incorrectly map height→X and horizontal→Z,
+#    causing the robot to appear flat on the ground walking in +Z.
 #
-# Derivation: R_total = R_z90 @ R_yuptoz
-#   R_yuptoz = [[1,0,0],[0,0,-1],[0,1,0]]   (Y-up -> Z-up, same as BVH)
-#   R_z90    = [[0,-1,0],[1,0,0],[0,0,1]]   (rotate +90 deg around Z: -Y -> +X)
-#   R_total  = [[0,0,1],[1,0,0],[0,1,0]]
+#    Contrast with BVH (Nokov): BVH is Y-up, so bvh_utils.py applies
+#    R_yuptoz = [[1,0,0],[0,0,-1],[0,1,0]].  AMASS is already Z-up.
 #
-# Verify: R_total * [0,1,0] = [0,0,1]  (Y->Z)
-#         R_total * [0,0,1] = [1,0,0]  (SMPL-X +Z facing -> robot +X)  det=1
-_SMPLX_TO_ROBOT_MAT = np.array([[0, 0, 1], [1, 0, 0], [0, 1, 0]], dtype=np.float32)
+_SMPLX_TO_ROBOT_MAT = np.eye(3, dtype=np.float32)
 _SMPLX_TO_ROBOT_ROT = R.from_matrix(_SMPLX_TO_ROBOT_MAT)
+
+# 2. T-pose data (get_smplx_tpose_positions)
+#    Called with global_orient=0 and transl=0, so the body is in the canonical
+#    SMPL-X model space: Y-up, lateral axis = X, forward axis ≈ Z.
+#    Mapping to robot space (Z-up, lateral=Y, forward=X):
+#      robot X = model Z  (forward)
+#      robot Y = model X  (lateral: SMPL-X left = +X → robot left = +Y)
+#      robot Z = model Y  (up)
+#    Matrix: [[0,0,1],[1,0,0],[0,1,0]]
+#
+_SMPLX_TPOSE_TO_ROBOT_MAT = np.array([[0, 0, 1], [1, 0, 0], [0, 1, 0]], dtype=np.float32)
 
 # Only the 22 body joints (excludes face / hand joints)
 _SMPLX_BODY_NUM = 22
@@ -327,7 +337,7 @@ def get_smplx_tpose_positions(npz_path: str, smplx_model_path: str,
     )
 
     positions  = tpose_out.joints.detach().numpy().squeeze()[:num_j]   # (K, 3)
-    positions  = positions @ _SMPLX_TO_ROBOT_MAT.T                    # SMPL-X -> robot frame
+    positions  = positions @ _SMPLX_TPOSE_TO_ROBOT_MAT.T              # canonical Y-up -> robot Z-up
     smplx_names = list(JOINT_NAMES[:num_j])
     phc_names   = [SMPLX_TO_PHC[n] for n in smplx_names]
     return positions, phc_names
