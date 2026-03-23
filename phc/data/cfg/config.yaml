@@ -40,6 +40,10 @@ real_traj: False
 
 # BVH retargeting parameters
 bvh_file: null       # single BVH file path
+# SMPL-X retargeting parameters
+npz_file: null       # single SMPL-X NPZ file path
+smplx_model_path: "data/assets/body_models"  # SMPL-X body model directory (smplx lib appends /smplx automatically)
+smplx_joint_mapping: "phc/data/cfg/smplx_joint_mapping.yaml"
 bvh_dir: null        # batch mode: directory containing .bvh files
 bvh_format: auto
 bvh_joint_mapping: "phc/data/cfg/bvh_joint_mapping.yaml"  # SMPL→BVH joint name mapping

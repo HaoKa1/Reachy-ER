@@ -11,3 +11,4 @@ easydict
 open3d
 hydra-core
 omegaconf
+smplx

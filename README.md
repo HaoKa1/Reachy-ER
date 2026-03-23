@@ -1,6 +1,6 @@
-# simple-PHC：BVH → 机器人关节角重定向工具
+# simple-PHC：动捕数据 → 机器人关节角重定向工具
 
-本项目基于 [PHC](https://github.com/ZhengyiLuo/PHC) 和 [GMR](https://github.com/YanjieZe/GMR) 改写，提供从 **BVH 动捕数据到机器人关节角序列**的离线重定向功能，无需 SMPL 体型模型或 Isaac Gym。
+本项目基于 [PHC](https://github.com/ZhengyiLuo/PHC) 和 [GMR](https://github.com/YanjieZe/GMR) 改写，提供从 **BVH / SMPL-X 动捕数据到机器人关节角序列**的离线重定向功能，无需 Isaac Gym。
 
 ---
 
@@ -62,33 +62,42 @@
 ```
 simple-PHC/
 ├── scripts/
-│   ├── fit_run_vis.py                        # 单文件流水线（shape→motion→可视化）
-│   ├── fit_batch.py                          # 批量流水线（多文件，无可视化）
+│   ├── fit_run_vis.py                        # BVH 单文件流水线（shape→motion→可视化）
+│   ├── fit_smplx_run.py                      # SMPL-X 单文件流水线（shape→motion→可视化）
+│   ├── fit_batch.py                          # BVH 批量流水线（多文件，无可视化）
 │   ├── data_process/
-│   │   ├── fit_bvh_shape_json_aniso.py       # 形体拟合（单文件）
-│   │   └── fit_bvh_motion_json_aniso.py      # 动作拟合（单文件）
+│   │   ├── fit_bvh_shape_json_aniso.py       # BVH 形体拟合
+│   │   ├── fit_bvh_motion_json_aniso.py      # BVH 动作拟合
+│   │   ├── fit_smplx_shape_json_aniso.py     # SMPL-X 形体拟合
+│   │   └── fit_smplx_motion_json_aniso.py    # SMPL-X 动作拟合
 │   └── vis/
-│       ├── vis_q_mj_json.py                  # MuJoCo 动作可视化
+│       ├── vis_q_mj_json.py                  # MuJoCo 动作可视化（BVH / SMPL-X 通用）
 │       ├── vis_shape.py                      # 形体拟合骨骼对比可视化（matplotlib）
 │       └── vis_bvh.py                        # BVH 原始骨骼预览（matplotlib）
 ├── phc/
 │   ├── utils/
 │   │   ├── torch_humanoid_batch.py           # 机器人 FK 批处理模型（来自 PHC）
 │   │   ├── bvh_utils.py                      # BVH 解析 + 正向运动学（来自 GMR）
+│   │   ├── smplx_utils.py                    # SMPL-X 加载 + 正向运动学
 │   │   └── rotation_conversions.py           # 旋转表示转换
 │   └── data/
 │       ├── cfg/
 │       │   ├── config.yaml                   # Hydra 根配置
-│       │   ├── bvh_joint_mapping.yaml         # SMPL→BVH 关节名映射 + SMPL 父链拓扑
+│       │   ├── bvh_joint_mapping.yaml        # SMPL→BVH 关节名映射 + SMPL 父链拓扑
+│       │   ├── smplx_joint_mapping.yaml      # SMPL 父链拓扑（SMPL-X 流专用）
 │       │   └── robot/                        # 机器人配置 YAML（*_fitting.yaml）
-│       └── assets/robot/                     # 机器人 MJCF + Mesh 文件
-├── data/bvh/                                 # 输入 BVH 文件（按动作类别分子目录）
+│       └── assets/
+│           ├── robot/                        # 机器人 MJCF + Mesh 文件
+│           └── body_models/smplx/            # SMPL-X 体型模型文件（需自行下载）
+├── data/
+│   ├── bvh/                                  # 输入 BVH 文件（按动作类别分子目录）
+│   └── smplx/                                # 输入 SMPL-X NPZ 文件（按数据集分子目录）
 ├── output/
 │   └── <robot_type>/
-│       ├── shape/                            # 每个 BVH 独立形体 JSON
-│       │   └── {bvh_stem}_shape.json
+│       ├── shape/                            # 每个文件独立形体 JSON
+│       │   └── {stem}_shape.json
 │       └── motion/                           # 动作拟合结果
-│           └── {bvh_stem}.json
+│           └── {stem}.json
 ├── docs/retargeting.md
 └── requirement.txt
 ```
@@ -184,18 +193,19 @@ L = ||robot_FK_joints - chain_aniso(BVH)|| + 0.01*||DOF||² + vel_weight*||ΔDOF
 
 ## 机器人配置
 
-| 形体/动作拟合（`robot=`）| 机器人 | 说明 |
-|--------------------------|--------|------|
-| `unitree_g1_fitting_nokov` | Unitree G1 | Nokov 动捕数据 |
-| `unitree_g1_fitting_lafan1` | Unitree G1 | LAFAN1 动捕数据 |
-| `cr1_fitting_nokov` | CR1B1PRO | Nokov 动捕数据 |
-| `cr1_fitting_lafan1` | CR1B1PRO | LAFAN1 动捕数据 |
+| 形体/动作拟合（`robot=`）| 机器人 | 数据流 | 说明 |
+|--------------------------|--------|--------|------|
+| `unitree_g1_fitting_nokov` | Unitree G1 | BVH | Nokov 动捕数据 |
+| `unitree_g1_fitting_lafan1` | Unitree G1 | BVH | LAFAN1 动捕数据 |
+| `unitree_g1_fitting_smplx` | Unitree G1 | SMPL-X | AMASS 等 SMPL-X 数据 |
+| `cr1_fitting_nokov` | CR1B1PRO | BVH | Nokov 动捕数据 |
+| `cr1_fitting_lafan1` | CR1B1PRO | BVH | LAFAN1 动捕数据 |
 
-其他机器人暂未做fitting适配。
+其他机器人暂未做 fitting 适配。
 
-`*_fitting.yaml` 与 `*.yaml` 的主要区别：拟合配置关闭自碰撞检测（`has_self_collision: False`）并在 `extend_config` / `joint_matches` 中额外定义脚趾虚拟关节；不同数据集（Nokov / LAFAN1）的 `smpl_pose_modifier` 也不同。
+`*_fitting.yaml` 与 `*.yaml` 的主要区别：拟合配置关闭自碰撞检测（`has_self_collision: False`）并在 `extend_config` / `joint_matches` 中额外定义脚趾虚拟关节；BVH 配置含 `smpl_pose_modifier`，SMPL-X 配置不需要（T-pose 已与 SMPL 对齐）。
 
-新增机器人需在 `phc/data/cfg/robot/` 下编写 `<robot>_fitting.yaml`，配置 `joint_matches`、`extend_config` 和 `smpl_pose_modifier`
+新增机器人：BVH 流参考 `*_fitting_nokov.yaml`，SMPL-X 流参考 `unitree_g1_fitting_smplx.yaml`。
 
 ---
 
@@ -215,7 +225,11 @@ SMPL 到 BVH 的关节名映射与 SMPL 父链拓扑统一定义在 `phc/data/cf
 
 ## 使用流程
 
-所有命令均在 `simple-PHC/` 目录下运行。
+所有命令均在 `motion_capture_data_process/` 目录下运行。
+
+---
+
+## BVH 流
 
 ### BVH 骨骼可视化（vis_bvh.py）
 
@@ -226,7 +240,7 @@ python scripts/vis/vis_bvh.py data/nokov/dance_martial_art/disco1-dance.bvh
 ```
 
 ---
-### 单独运行形体拟合
+### BVH 单独运行形体拟合
 
 ```bash
 python scripts/data_process/fit_bvh_shape_json_aniso.py \
@@ -243,7 +257,7 @@ python scripts/data_process/fit_bvh_shape_json_aniso.py \
 输出：`output/<robot_type>/shape/<bvh_stem>_shape.json`
 
 ---
-### 形体拟合可视化（vis_shape.py）
+### BVH 形体拟合可视化（vis_shape.py）
 
 对比 BVH T-pose 骨骼（灰色）与机器人关节位置（彩色）的 3D 骨骼对比图，用于调试 `smpl_pose_modifier` 和 shape fitting 结果。
 
@@ -261,7 +275,7 @@ python scripts/vis/vis_shape.py \
 
 ---
 
-### 单独运行动作拟合
+### BVH 单独运行动作拟合
 
 需先对同一 BVH 文件运行形体拟合，shape JSON 路径自动推导（无需手动传入）。
 
@@ -282,7 +296,92 @@ python scripts/data_process/fit_bvh_motion_json_aniso.py \
 
 ---
 
-### MuJoCo 可视化
+### BVH 单文件流水线（含可视化）
+
+```bash
+python scripts/fit_run_vis.py \
+    robot=unitree_g1_fitting_nokov \
+    bvh_file=data/bvh/nokov/dance_martial_art/disco1-dance.bvh
+```
+
+形体 JSON 已存在时自动跳过形体拟合（增量处理）。
+
+| 参数 | 默认值 | 说明 |
+|------|--------|------|
+| `force_shape` | `false` | 强制重新运行形体拟合 |
+| `robot_vis` | 自动 | 可视化机器人配置名（默认与 `robot` 相同）|
+| `vis` | `true` | `false` 时跳过可视化 |
+
+---
+
+## SMPL-X 流
+
+SMPL-X 流使用 AMASS 等数据集提供的 `.npz` 文件作为输入。NPZ 文件应包含 `pose_body`、`root_orient`、`trans`、`betas`、`gender`、`mocap_frame_rate` 字段。
+
+SMPL-X 体型模型文件需从 [SMPL-X 官网](https://smpl-x.is.tue.mpg.de/) 下载后放到 `data/assets/body_models/smplx/`（目录内应含 `SMPLX_NEUTRAL.pkl` 等文件）。
+
+### SMPL-X 单独运行形体拟合
+
+```bash
+python scripts/data_process/fit_smplx_shape_json_aniso.py \
+    robot=unitree_g1_fitting_smplx \
+    npz_file=data/smplx/ACCAD/Female1Walking_c3d/B1_-_stand_to_walk_stageii.npz
+```
+
+| 参数 | 默认值 | 说明 |
+|------|--------|------|
+| `train_iterations` | `3000` | Adam 迭代次数 |
+| `vis` | `true` | 拟合后显示 3D 骨骼对比图 |
+| `smplx_model_path` | `data/assets/body_models` | SMPL-X 模型目录 |
+| `output` | 自动 | 自定义输出路径（默认 `output/{robot_type}/shape/{npz_stem}_shape.json`）|
+
+与 BVH 形体拟合的核心区别：参考骨骼不来自 BVH T-pose，而是由 SMPL-X 前向模型用 `betas` 参数计算得到的 T-pose 关节位置，体型参数直接编码在数据中，无需额外推导。
+
+---
+
+### SMPL-X 单独运行动作拟合
+
+需先对同一 NPZ 文件运行形体拟合，shape JSON 路径自动推导。
+
+```bash
+python scripts/data_process/fit_smplx_motion_json_aniso.py \
+    robot=unitree_g1_fitting_smplx \
+    npz_file=data/smplx/ACCAD/Female1Walking_c3d/B1_-_stand_to_walk_stageii.npz
+```
+
+| 参数 | 默认值 | 说明 |
+|------|--------|------|
+| `fitting_iterations` | `500` | Adam 迭代次数 |
+| `vel_weight` | `0.005` | 关节角速度惩罚权重 |
+| `motion_fps` | `50` | 目标帧率（同时作为速度惩罚归一化基准）|
+| `motion_lr` | `0.02` | Adam 学习率 |
+| `smplx_model_path` | `data/assets/body_models` | SMPL-X 模型目录 |
+| `output` | 自动 | 自定义输出目录（默认 `output/{robot_type}/motion/`）|
+
+输出：`output/<robot_type>/motion/<npz_stem>.json`
+
+---
+
+### SMPL-X 单文件流水线（含可视化）
+
+```bash
+python scripts/fit_smplx_run.py \
+    robot=unitree_g1_fitting_smplx \
+    npz_file=data/smplx/ACCAD/Female1Walking_c3d/B1_-_stand_to_walk_stageii.npz
+```
+
+形体 JSON 已存在时自动跳过形体拟合（增量处理）。
+
+| 参数 | 默认值 | 说明 |
+|------|--------|------|
+| `force_shape` | `false` | 强制重新运行形体拟合 |
+| `robot_vis` | 自动 | 可视化机器人配置名（默认去掉 `_fitting_smplx` 后缀）|
+| `vis` | `true` | `false` 时跳过可视化 |
+| `smplx_model_path` | `data/assets/body_models` | SMPL-X 模型目录 |
+
+---
+
+### MuJoCo 可视化（BVH / SMPL-X 通用）
 
 > `robot=` 可使用 fitting config（如 `unitree_g1_fitting_nokov`）或干净原版（如 `unitree_g1`），两者均包含所需的 `asset.assetFileName` 字段。通过 `fit_run_vis.py` 运行时默认直接复用 fitting config。
 
@@ -312,25 +411,7 @@ python scripts/vis/vis_q_mj_json.py \
 
 ---
 
-### 单文件流水线（含可视化）
-
-```bash
-python scripts/fit_run_vis.py \
-    robot=unitree_g1_fitting_nokov \
-    bvh_file=data/nokov/dance_martial_art/disco1-dance.bvh
-```
-
-形体 JSON 已存在时自动跳过形体拟合（增量处理）。
-
-| 参数 | 默认值 | 说明 |
-|------|--------|------|
-| `force_shape` | `false` | 强制重新运行形体拟合 |
-| `robot_vis` | 自动 | 可视化机器人配置名（默认与 `robot` 相同，即直接使用 fitting config）|
-| `vis` | `true` | `false` 时跳过可视化 |
-
----
-
-### 批量流水线（无可视化）
+### BVH 批量流水线（无可视化）
 
 ```bash
 python scripts/fit_batch.py \
@@ -363,7 +444,9 @@ python scripts/fit_batch.py \
 }
 ```
 
-### 动作 JSON（`{bvh_stem}.json`）
+### 动作 JSON（`{stem}.json`）
+
+BVH 流和 SMPL-X 流输出相同的 JSON schema，可直接用 `vis_q_mj_json.py` 可视化。
 
 ```json
 {
@@ -371,15 +454,16 @@ python scripts/fit_batch.py \
   "robot_type": "g1",
   "num_frames": 300,
   "dof_names": ["left_hip_pitch_joint", "..."],
-  "bvh_joint_names": ["LeftUpLeg", "..."],
   "root_trans_offset": [[x, y, z], "..."],
   "dof": [[d0, d1, "..."], "..."],
   "root_rot": [[x, y, z, w], "..."],
-  "bvh_joints": [[...], "..."],
+  "ref_joints": [[[x, y, z], "..."], "..."],
   "local_body_pos": [[...], "..."],
   "contact_mask": [[left, right], "..."]
 }
 ```
+
+> `ref_joints`：经过形体拟合缩放与地面对齐后的参考关节坐标 `(N, K, 3)`，用于可视化时对比人体骨架与机器人骨架，与数据来源（BVH / SMPL-X）无关。
 
 ---
 

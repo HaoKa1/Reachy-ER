@@ -440,7 +440,7 @@ def _fit_single(
         "root_trans_offset": root_trans_final.squeeze().detach().numpy().tolist(),
         "dof": dof_pos_new.squeeze().detach().numpy().tolist(),
         "root_rot": sRot.from_rotvec(root_rot_new.detach().numpy()).as_quat().tolist(),
-        "bvh_joints": joints_aligned.detach().numpy().tolist(),
+        "ref_joints": joints_aligned.detach().numpy().tolist(),
         "local_body_pos": local_body_pos.detach().numpy().tolist(),
         "contact_mask": contact_mask.tolist(),
     }

@@ -1,0 +1,60 @@
+# SMPL-X joint mapping configuration for the motion_capture_data_process pipeline
+#
+# This file is the SMPL-X counterpart of bvh_joint_mapping.yaml.
+#
+# The "fixed" / "dynamic" BVH name sections are NOT needed here because
+# smplx_utils.py already renames all SMPL-X joints to PHC names before
+# returning frame data.  Only the smpl_parent topology is required for
+# _build_parent_idx() in the shape and motion fitting scripts.
+#
+# smplx_to_phc reference (informational — actual mapping is in smplx_utils.py):
+#   pelvis        -> Pelvis        left_hip      -> L_Hip
+#   right_hip     -> R_Hip         spine1        -> Spine1
+#   left_knee     -> L_Knee        right_knee    -> R_Knee
+#   spine2        -> Spine2        left_ankle    -> L_Ankle
+#   right_ankle   -> R_Ankle       spine3        -> Spine3
+#   left_foot     -> L_Toe         right_foot    -> R_Toe
+#   neck          -> Neck          left_collar   -> L_Collar
+#   right_collar  -> R_Collar      head          -> Head
+#   left_shoulder -> L_Shoulder    right_shoulder-> R_Shoulder
+#   left_elbow    -> L_Elbow       right_elbow   -> R_Elbow
+#   left_wrist    -> L_Hand        right_wrist   -> R_Hand
+
+# ---------------------------------------------------------------------------
+# SMPL skeleton parent hierarchy
+# Identical to the smpl_parent section in bvh_joint_mapping.yaml.
+# Used by _build_parent_idx() to resolve chain ancestors.
+# ---------------------------------------------------------------------------
+smpl_parent:
+  # Lower body
+  L_Hip:      "Pelvis"
+  R_Hip:      "Pelvis"
+  L_Knee:     "L_Hip"
+  R_Knee:     "R_Hip"
+  L_Ankle:    "L_Knee"
+  R_Ankle:    "R_Knee"
+  L_Foot:     "L_Ankle"
+  R_Foot:     "R_Ankle"
+  L_Toe:      "L_Ankle"     # SMPL-X left_foot attaches to ankle
+  R_Toe:      "R_Ankle"
+
+  # Spine
+  Torso:      "Pelvis"
+  Spine1:     "Pelvis"
+  Spine2:     "Spine1"
+  Spine3:     "Spine2"
+  Chest:      "Spine3"
+  Neck:       "Chest"
+  Head:       "Neck"
+
+  # Upper body
+  L_Collar:   "Chest"
+  R_Collar:   "Chest"
+  L_Shoulder: "L_Collar"
+  R_Shoulder: "R_Collar"
+  L_Elbow:    "L_Shoulder"
+  R_Elbow:    "R_Shoulder"
+  L_Wrist:    "L_Elbow"
+  R_Wrist:    "R_Elbow"
+  L_Hand:     "L_Wrist"     # SMPL-X left_wrist is the hand target
+  R_Hand:     "R_Wrist"

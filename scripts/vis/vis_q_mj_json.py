@@ -137,7 +137,7 @@ def main(cfg : DictConfig) -> None:
             "dof":               np.array(motion_json["dof"]),
             "root_trans_offset": np.array(motion_json["root_trans_offset"]),
             "root_rot":          np.array(motion_json["root_rot"]),
-            "bvh_joints":        np.array(motion_json["bvh_joints"]),
+            "bvh_joints":        np.array(motion_json["ref_joints"]),
         }
 
     else:
