@@ -289,20 +289,23 @@ def read_bvh(filename, start=None, end=None, order=None):
     return Anim(rotations, positions, offsets, parents, names, fps=fps)
 
 
-def get_tpose_positions(bvh_file, pose_override=None):
+def get_tpose_positions(bvh_file, pose_override=None, rotation_matrix=None):
     """Extract T-pose joint positions from BVH HIERARCHY offsets (no motion frames needed).
 
     Uses identity quaternions with the skeleton offsets to compute global positions,
     replicating what the BVH hierarchy encodes as the rest/T-pose.
-    Applies Y-up → Z-up coordinate transform and converts cm → m.
+    Applies a coordinate transform and converts cm → m.
 
     Args:
         bvh_file: path to .bvh file.
         pose_override: optional dict mapping BVH bone name → (4,) float32 wxyz quaternion.
-                       Overrides the identity rotation for the specified joint, allowing
-                       the BVH T-pose to be adjusted to match the robot's zero-pose
-                       (analogous to bvh_retarget's bvh_zero_pose_modifier / PHC's
-                       smpl_pose_modifier).
+                       Applied as local FK rotations to adjust per-bone T-pose direction
+                       (e.g. rotate shoulder so arm points down).
+        rotation_matrix: optional (3, 3) float32 ndarray. The final coordinate transform
+                         applied to all output positions. Defaults to the standard
+                         Y-up→Z-up matrix [[1,0,0],[0,0,-1],[0,1,0]].
+                         Pass the combined matrix from robot config (tpose_rotation_matrix)
+                         to bake in any global orientation correction.
     Returns:
         tpose_zup: (J, 3) float32 array of global joint positions in Z-up metres.
         bone_names: list[str] of bone names, same order as axis 0 of tpose_zup.
@@ -314,11 +317,11 @@ def get_tpose_positions(bvh_file, pose_override=None):
     if pose_override:
         for bone_name, q_wxyz in pose_override.items():
             if bone_name in data.bones:
-                idx = data.bones.index(bone_name)
-                identity_quats[0, idx] = q_wxyz
+                identity_quats[0, data.bones.index(bone_name)] = q_wxyz
     tpose_lpos = data.offsets[np.newaxis]  # (1, J, 3)
     _, tpose_gpos = quat_fk(identity_quats, tpose_lpos, data.parents)
-    rotation_matrix = np.array([[1, 0, 0], [0, 0, -1], [0, 1, 0]], dtype=np.float32)
+    if rotation_matrix is None:
+        rotation_matrix = np.array([[1, 0, 0], [0, 0, -1], [0, 1, 0]], dtype=np.float32)
     tpose_zup = (tpose_gpos[0] @ rotation_matrix.T / 100.0).astype(np.float32)
     return tpose_zup, data.bones
 

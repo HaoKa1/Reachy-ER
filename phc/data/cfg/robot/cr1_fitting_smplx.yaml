@@ -1,0 +1,106 @@
+# CR1 fitting config for SMPL-X input
+#
+# Counterpart of cr1_fitting_nokov.yaml for the SMPL-X pipeline.
+# Key differences from the BVH/Nokov config:
+#   - tpose_rotation_matrix removed: SMPL-X coordinate handling is done
+#     internally by _SMPLX_TO_ROBOT_MAT in smplx_utils.py.
+#   - pose_modifier adapted for SMPL-X: arms in T-pose point along ±X in
+#     Y-up body space (same convention as BVH), but the required rotation
+#     angles differ because SMPL-X parent frames differ from BVH joint frames.
+
+humanoid_type: cr1
+bias_offset: False
+has_self_collision: True
+has_mesh: False
+has_jt_limit: True
+has_dof_subset: True
+has_upright_start: False
+has_smpl_pd_offset: False
+remove_toe: False
+motion_sym_loss: False
+sym_loss_coef: 1
+big_ankle: True
+
+has_shape_obs: false
+has_shape_obs_disc: false
+has_shape_variation: False
+
+masterfoot: False
+freeze_toe: false
+freeze_hand: False
+box_body: True
+real_weight: True
+real_weight_porpotion_capsules: True
+real_weight_porpotion_boxes: True
+
+body_names: ['base_link',
+             'left_hip_y_link', 'left_hip_x_link', 'left_hip_z_link', 'left_knee_link', 'left_ankle_y_link', 'left_ankle_x_link',
+             'right_hip_y_link', 'right_hip_x_link', 'right_hip_z_link', 'right_knee_link', 'right_ankle_y_link', 'right_ankle_x_link',
+             'waist_z_link', 'waist_x_link', 'body',
+             'left_shoulder_y_link', 'left_shoulder_x_link', 'left_shoulder_z_link', 'left_elbow_link',
+             'right_shoulder_y_link', 'right_shoulder_x_link', 'right_shoulder_z_link', 'right_elbow_link']
+
+asset:
+  assetRoot: "./"
+  assetFileName: "phc/data/assets/robot/cr1b1pro/CR1-PRO-B1.xml"
+  urdfFileName: "phc/data/assets/robot/cr1b1pro/CR1-PRO-B1.urdf"
+
+extend_config:
+  - joint_name: left_hand_link
+    parent_name: left_elbow_link
+    pos: [0.0, 0.0, -0.32]
+    rot: [1.0, 0.0, 0.0, 0.0]
+  - joint_name: right_hand_link
+    parent_name: right_elbow_link
+    pos: [0.0, 0.0, -0.32]
+    rot: [1.0, 0.0, 0.0, 0.0]
+  - joint_name: head_link
+    parent_name: body
+    pos: [-0.05, 0.0, 0.5]
+    rot: [1.0, 0.0, 0.0, 0.0]
+  # Virtual toe joints: constrain foot yaw to prevent pigeon-toed fitting.
+  # ankle_x_link local frame: +X is toe direction (collision box front edge ~0.175m).
+  # Z=0 keeps the toe at ankle-joint height (same as G1 convention); avoids a
+  # Z-mismatch between FK and the shape-fitted target that causes leg-bunching.
+  - joint_name: left_toe_link
+    parent_name: left_ankle_x_link
+    pos: [0.10, 0.0, 0.0]
+    rot: [1.0, 0.0, 0.0, 0.0]
+  - joint_name: right_toe_link
+    parent_name: right_ankle_x_link
+    pos: [0.10, 0.0, 0.0]
+    rot: [1.0, 0.0, 0.0, 0.0]
+
+joint_matches:
+  - [ "base_link",           "Pelvis" ]
+  - [ "left_hip_y_link",     "L_Hip" ]
+  - [ "left_knee_link",      "L_Knee" ]
+  - [ "left_ankle_x_link",   "L_Ankle" ]
+  - [ "right_hip_y_link",    "R_Hip" ]
+  - [ "right_knee_link",     "R_Knee" ]
+  - [ "right_ankle_x_link",  "R_Ankle" ]
+  - [ "left_toe_link",       "L_Toe" ]
+  - [ "right_toe_link",      "R_Toe" ]
+  - [ "left_shoulder_x_link","L_Shoulder" ]
+  - [ "left_elbow_link",     "L_Elbow" ]
+  - [ "left_hand_link",      "L_Hand" ]
+  - [ "right_shoulder_x_link","R_Shoulder" ]
+  - [ "right_elbow_link",    "R_Elbow" ]
+  - [ "right_hand_link",     "R_Hand" ]
+  - [ "head_link",           "Head" ]
+
+# pose_modifier: adjust SMPL-X T-pose to match CR1's zero pose.
+#
+# SMPL-X T-pose has arms horizontal along ±X in Y-up body space.
+# CR1 zero pose has arms hanging down (-Z in robot space).
+# Rotations bring the SMPL-X arm joints into alignment with the robot.
+#
+# Pelvis is omitted — global orientation is handled by _SMPLX_TO_ROBOT_MAT.
+#
+# Starting values mirror the BVH/Nokov config; adjust if the fitted
+# arm position is off (run vis_compare_pose_modifier.py to verify).
+pose_modifier:
+  - L_Shoulder: "[0, 0, -np.pi/2]"   # left arm: horizontal +X  ->  down -Y
+  - R_Shoulder: "[0, 0, np.pi/2]"    # right arm: horizontal -X ->  down -Y
+  - L_Elbow: "[0, -np.pi/2, 0]"      # forearm alignment after shoulder rotation
+  - R_Elbow: "[0, np.pi/2, 0]"

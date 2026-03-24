@@ -67,7 +67,7 @@ joint_matches:
   - ["head_link", "Head"]
 
 
-smpl_pose_modifier:
+pose_modifier:
   - Pelvis: "[np.pi/2, 0, np.pi/2]"
   - L_Shoulder: "[0, 0, -np.pi/2]"
   - R_Shoulder: "[0, 0, np.pi/2]"

@@ -1,21 +1,21 @@
 """
-Batch pipeline: shape fitting + motion fitting for all BVH files in a directory.
+BVH 批量流水线：对目录下所有 BVH 文件依次执行形体拟合 + 动作拟合。
 
-Each BVH file gets its own shape JSON and motion JSON:
+每个 BVH 文件独立生成：
   output/{robot_type}/shape/{bvh_stem}_shape.json
   output/{robot_type}/motion/{bvh_stem}.json
 
-Files are processed in parallel (num_workers processes). Each worker handles
-one BVH file and runs shape fitting → motion fitting sequentially for that file.
+多个文件并行处理（num_workers 进程），每个 worker 对单个文件串行执行
+形体拟合 → 动作拟合。
 
 Usage:
-    python scripts/fit_batch.py \\
+    python scripts/fit_bvh_batch.py \\
         robot=unitree_g1_fitting_nokov \\
-        bvh_dir=data/bvh/dance_martial_art/
+        bvh_dir=data/nokov/dance_martial_art/
 
 Optional overrides:
-    num_workers=10      # parallel worker count (default: 10)
-    force_shape=true    # re-run shape fitting even if JSON already exists
+    num_workers=10      # 并行进程数（默认 10）
+    force_shape=true    # 强制重新运行形体拟合（即使 JSON 已存在）
 """
 
 import os
@@ -78,7 +78,7 @@ def main(cfg: DictConfig) -> None:
     bvh_dir = _abs(cfg.get("bvh_dir"))
     if bvh_dir is None:
         raise ValueError("bvh_dir is required.\n"
-                         "  python scripts/fit_batch.py robot=<robot_fitting> "
+                         "  python scripts/fit_bvh_batch.py robot=<robot_fitting> "
                          "bvh_dir=<path/to/bvh/dir/>")
 
     bvh_files = sorted(glob.glob(os.path.join(bvh_dir, "*.bvh")))

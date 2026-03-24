@@ -48,6 +48,18 @@ extend_config:
     parent_name: body
     pos: [-0.05, 0.0, 0.5]
     rot: [1.0, 0.0, 0.0, 0.0]
+  # Virtual toe joints: constrain foot yaw to prevent pigeon-toed fitting.
+  # ankle_x_link local frame: +X is toe direction (collision box front edge ~0.175m).
+  # Z=0 keeps the toe at ankle-joint height (same as G1 convention); avoids a
+  # Z-mismatch between FK and the shape-fitted target that causes leg-bunching.
+  - joint_name: left_toe_link
+    parent_name: left_ankle_x_link
+    pos: [0.10, 0.0, 0.0]
+    rot: [1.0, 0.0, 0.0, 0.0]
+  - joint_name: right_toe_link
+    parent_name: right_ankle_x_link
+    pos: [0.10, 0.0, 0.0]
+    rot: [1.0, 0.0, 0.0, 0.0]
 
 joint_matches:
   - [ "base_link", "Pelvis" ]
@@ -57,6 +69,8 @@ joint_matches:
   - [ "right_hip_y_link", "R_Hip" ]
   - [ "right_knee_link", "R_Knee" ]
   - [ "right_ankle_x_link", "R_Ankle" ]
+  - [ "left_toe_link", "L_Toe" ]
+  - [ "right_toe_link", "R_Toe" ]
   - [ "left_shoulder_x_link", "L_Shoulder" ]
   - [ "left_elbow_link", "L_Elbow" ]
   - [ "left_hand_link", "L_Hand" ]
@@ -65,8 +79,12 @@ joint_matches:
   - [ "right_hand_link", "R_Hand" ]
   - [ "head_link", "Head" ]
 
-smpl_pose_modifier:
-  - Pelvis: "[0, np.pi/2, 0]"
+tpose_rotation_matrix:          # Y-up→Z-up base @ Ry(π/2): pelvis orientation correction baked in
+  - [0, 0, 1]
+  - [1, 0, 0]
+  - [0, 1, 0]
+
+pose_modifier:
   - L_Shoulder: "[0, 0, -np.pi/2]"
   - R_Shoulder: "[0, 0, np.pi/2]"
   - L_Elbow: "[0, -np.pi/2, 0]"

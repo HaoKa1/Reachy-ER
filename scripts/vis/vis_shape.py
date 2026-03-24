@@ -3,7 +3,7 @@ Visualise a fitted shape JSON as a matplotlib 3D skeleton plot.
 
 Loads an existing shape JSON (produced by fit_bvh_shape_json_aniso.py) and
 shows three overlaid skeletons:
-  Grey   — Raw BVH T-pose (with smpl_pose_modifier, before scaling)
+  Grey   — Raw BVH T-pose (with pose_modifier, before scaling)
   Blue   — Robot FK zero pose
   Red    — Fitted BVH (chain-scaled + offset from shape JSON)
 
@@ -92,9 +92,9 @@ def _topo_order(parent_idx):
     return order
 
 
-def _build_pose_override(smpl_pose_modifier, smpl_to_bvh_mapping, available):
+def _build_pose_override(pose_modifier, smpl_to_bvh_mapping, available):
     pose_override = {}
-    for mod in (smpl_pose_modifier or []):
+    for mod in (pose_modifier or []):
         for smpl_name, aa_str in mod.items():
             if smpl_name not in smpl_to_bvh_mapping:
                 continue
@@ -167,15 +167,18 @@ def main(cfg: DictConfig) -> None:
     _bvh_raw  = read_bvh(bvh_file)
     available = set(_bvh_raw.bones)
     mapping   = build_smpl_to_bvh_mapping(available)
-    smpl_mod  = getattr(cfg.robot, "smpl_pose_modifier", None) or []
+    smpl_mod      = getattr(cfg.robot, "pose_modifier", None) or []
     pose_override = _build_pose_override(smpl_mod, mapping, available)
+    tpose_rot_cfg = getattr(cfg.robot, "tpose_rotation_matrix", None)
+    tpose_rot_mat = np.array(tpose_rot_cfg, dtype=np.float32) if tpose_rot_cfg is not None else None
 
     robot_joint_pick = [pair[0] for pair in cfg.robot.joint_matches]
     smpl_joint_pick  = [pair[1] for pair in cfg.robot.joint_matches]
     bvh_joint_pick   = [mapping[s] for s in smpl_joint_pick]
     bvh_joint_idx    = [_bvh_raw.bones.index(j) for j in bvh_joint_pick]
 
-    tpose_positions, _ = get_tpose_positions(bvh_file, pose_override=pose_override)
+    tpose_positions, _ = get_tpose_positions(bvh_file, pose_override=pose_override,
+                                              rotation_matrix=tpose_rot_mat)
     bvh_joints = torch.from_numpy(tpose_positions[bvh_joint_idx]).unsqueeze(0)  # (1,K,3)
 
     K = len(robot_joint_pick)

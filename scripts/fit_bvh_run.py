@@ -9,14 +9,14 @@ its stem name. If the shape JSON already exists, step 1 is skipped
 (pass force_shape=true to re-run it).
 
 Usage:
-    python scripts/fit_run_vis.py \\
-        robot=k3_fitting \\
-        bvh_file=data/bvh/dance/disco1.bvh
+    python scripts/fit_bvh_run.py \\
+        robot=cr1_fitting_nokov \\
+        bvh_file=data/nokov/dance/disco1.bvh
 
 Optional overrides:
     force_shape=true    # re-run shape fitting even if JSON exists
-    robot_vis=k3        # override vis robot config (default: strip _fitting)
-    vis=false           # skip visualization
+    robot_vis=cr1       # override vis robot config (default: strip _fitting)
+    vis=false           # skip shape plt and MuJoCo visualization
 """
 
 import os
@@ -43,7 +43,7 @@ def main(cfg: DictConfig) -> None:
     bvh_file = _abs(cfg.bvh_file)
     if bvh_file is None:
         raise ValueError("bvh_file is required.\n"
-                         "  python scripts/fit_run_vis.py robot=<robot_fitting> "
+                         "  python scripts/fit_bvh_run.py robot=<robot_fitting> "
                          "bvh_file=<path/to/file.bvh>")
     if not os.path.exists(bvh_file):
         raise FileNotFoundError(f"BVH file not found: {bvh_file}")
@@ -61,6 +61,7 @@ def main(cfg: DictConfig) -> None:
 
     force_shape = bool(cfg.get("force_shape", False))
     do_vis      = bool(cfg.vis)
+    vis_flag    = "true" if do_vis else "false"
 
     SEP = "=" * 64
 
@@ -82,7 +83,7 @@ def main(cfg: DictConfig) -> None:
             f"robot={robot_cfg}",
             f"bvh_file={bvh_file}",
             f"output={shape_json}",
-            "vis=false",
+            f"vis={vis_flag}",
         ])
     else:
         skip_step("Step 1 / 3 — Shape fitting",

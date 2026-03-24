@@ -79,8 +79,12 @@ joint_matches:
   - ["right_toe_link", "R_Toe"]
 
 
-smpl_pose_modifier:
-  - Pelvis: "[0, np.pi/2, 0]"
+tpose_rotation_matrix:          # Y-up→Z-up base @ Ry(π/2): pelvis orientation correction baked in
+  - [0, 0, 1]
+  - [1, 0, 0]
+  - [0, 1, 0]
+
+pose_modifier:
   - L_Shoulder: "[0, 0, -np.pi/2]"
   - R_Shoulder: "[0, 0, np.pi/2]"
   - L_Elbow: "[0, -np.pi/2, 0]"

@@ -107,11 +107,11 @@ pose_aa_robot = np.repeat(sRot.identity().as_rotvec()[None,None,None,],
 
 ```python
 pose_aa_stand = np.zeros((1, 72))  # 24 joints * 3 axis-angle
-for modifiers in cfg.robot.smpl_pose_modifier:
+for modifiers in cfg.robot.pose_modifier:
     pose_aa_stand[:, SMPL_BONE_ORDER_NAMES.index(key)] = sRot.from_euler("xyz", value).as_rotvec()
 ```
 
-SMPL 的 T-pose（手臂水平展开）与机器人的 T-pose 通常不一致。`smpl_pose_modifier` 将 SMPL 调整为与机器人相似的姿态。例如 G1 的配置:
+SMPL 的 T-pose（手臂水平展开）与机器人的 T-pose 通常不一致。`pose_modifier` 将 SMPL 调整为与机器人相似的姿态。例如 G1 的配置:
 - `Pelvis: [π/2, 0, π/2]` — 旋转骨盆以对齐坐标系
 - `L_Shoulder: [0, 0, -π/2]` — 将左臂从水平放下至体侧
 - `L_Elbow: [0, -π/2, 0]` — 弯曲左肘
@@ -429,7 +429,7 @@ def load_bvh_file(bvh_file, format="lafan1"):
 BVH 没有参数化体型模型，无法调整关节比例。但全局缩放足以匹配人-机比例。
 
 **变更点**:
-- 去除 `SMPL_Parser` 和 `smpl_pose_modifier`
+- 去除 `SMPL_Parser` 和 `pose_modifier`
 - 从 BVH 第一帧提取关节 3D 位置作为参考
 - 仅优化 `scale`
 

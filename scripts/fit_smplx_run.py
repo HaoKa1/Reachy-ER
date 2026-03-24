@@ -75,6 +75,7 @@ def main(cfg: DictConfig) -> None:
 
     force_shape = bool(cfg.get("force_shape", False))
     do_vis      = bool(cfg.vis)
+    vis_flag    = "true" if do_vis else "false"
 
     SEP = "=" * 64
 
@@ -99,7 +100,7 @@ def main(cfg: DictConfig) -> None:
             f"npz_file={npz_file}",
             f"smplx_model_path={smplx_model_path}",
             f"output={shape_json}",
-            "vis=false",
+            f"vis={vis_flag}",
         ])
     else:
         skip_step("Step 1 / 3 — Shape fitting",

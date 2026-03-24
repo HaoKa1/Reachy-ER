@@ -2,7 +2,7 @@
 #
 # Counterpart of unitree_g1_fitting_nokov.yaml for the SMPL-X pipeline.
 # Key differences from the BVH/Nokov config:
-#   - smpl_pose_modifier removed: SMPL-X T-pose already matches SMPL convention;
+#   - pose_modifier removed: SMPL-X T-pose already matches SMPL convention;
 #     no synthetic pose correction is needed during shape fitting.
 #   - smplx_model_path added: path to SMPL-X body model files (can also be
 #     passed on the command line: smplx_model_path=<path>).
@@ -86,7 +86,7 @@ joint_matches:
   - ["left_toe_link",           "L_Toe"]
   - ["right_toe_link",          "R_Toe"]
 
-# smpl_pose_modifier: adjust SMPL-X T-pose to match the robot's zero pose.
+# pose_modifier: adjust SMPL-X T-pose to match the robot's zero pose.
 #
 # These rotations are applied to body_pose (SMPL-X local parent frames) so
 # that the T-pose used in shape fitting matches the robot's arm position at
@@ -98,7 +98,7 @@ joint_matches:
 # have arms along ±X in Y-up body space, and the local parent frames of
 # collar/shoulder joints are similarly oriented in both representations.
 # Verify with:  vis=true  and adjust if the fitted arm position is off.
-smpl_pose_modifier:
+pose_modifier:
   - L_Shoulder: "[0, 0, -np.pi/3]"   # left arm: horizontal +X  ->  down -Y
   - R_Shoulder: "[0, 0, np.pi/3]"    # right arm: horizontal -X ->  down -Y
   - L_Elbow: "[0, -np.pi/2, 0]"      # forearm alignment after shoulder rotation

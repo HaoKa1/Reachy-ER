@@ -160,7 +160,7 @@ def main(cfg: DictConfig) -> None:
     # Values are axis-angle [rx, ry, rz] in SMPL-X body_pose local frames.
     # Pelvis is intentionally skipped — global orientation is handled by
     # _SMPLX_TO_ROBOT_MAT in smplx_utils.py.
-    smpl_mod = list(getattr(cfg.robot, "smpl_pose_modifier", None) or [])
+    smpl_mod = list(getattr(cfg.robot, "pose_modifier", None) or [])
     pose_modifier = {}
     for mod in smpl_mod:
         for phc_name, aa_str in mod.items():

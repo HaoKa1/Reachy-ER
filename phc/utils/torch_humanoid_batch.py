@@ -53,7 +53,7 @@ class Humanoid_Batch:
         
         self.mjcf_data = mjcf_data = self.from_mjcf(self.mjcf_file)
         self.body_names = copy.deepcopy(mjcf_data['node_names'])
-        self._parents = mjcf_data['parent_indices']
+        self._parents = mjcf_data['parent_indices'].to(device)
         self.body_names_augment = copy.deepcopy(mjcf_data['node_names'])
         self._offsets = mjcf_data['local_translation'][None, ].to(device)
         self._local_rotation = mjcf_data['local_rotation'][None, ].to(device)
@@ -82,7 +82,7 @@ class Humanoid_Batch:
                 self.dof_names.append(j.attrib['name'])
             self.has_freejoint = False
         
-        self.dof_axis = torch.tensor(self.dof_axis)
+        self.dof_axis = torch.tensor(self.dof_axis).to(device)
 
         for extend_config in cfg.extend_config:
             self.body_names_augment += [extend_config.joint_name]

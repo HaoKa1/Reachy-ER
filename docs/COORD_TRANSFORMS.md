@@ -17,39 +17,65 @@
 
 ## 一、BVH 管线（NOKOV / LAFAN1）
 
-### 变换矩阵
+### 动作帧变换矩阵（固定）
+
+动作帧在 `load_bvh_file` 中统一变换，NOKOV 和 LAFAN1 相同：
 
 ```python
-# phc/utils/bvh_utils.py
+# phc/utils/bvh_utils.py — load_bvh_file
 rotation_matrix = np.array([[1, 0, 0],
                              [0, 0, -1],
                              [0, 1, 0]], dtype=np.float32)
 ```
 
-### 数学含义
+即：BVH `+Y`（up）→ 机器人 `+Z`，BVH `+Z`（forward）→ 机器人 `−Y`，同时除以 100（cm → m）。
+
+### T-pose 变换矩阵（per-config，含 Pelvis 修正）
+
+T-pose 用于形体拟合，矩阵存放在各 robot YAML 的 `tpose_rotation_matrix` 字段，
+由**基础 Y-up→Z-up 矩阵**与 **Pelvis 朝向修正旋转**合并而成，各配置不同：
+
+#### NOKOV（`*_fitting_nokov.yaml`）
+
+Pelvis 在 NOKOV T-pose 中额外绕 Y 轴旋转 π/2（`Ry(π/2)`），合并后：
 
 $$
-\begin{pmatrix} x_\text{robot} \\ y_\text{robot} \\ z_\text{robot} \end{pmatrix}
-=
-\begin{pmatrix} 1 & 0 & 0 \\ 0 & 0 & 1 \\ 0 & -1 & 0 \end{pmatrix}
-\begin{pmatrix} x_\text{bvh} \\ y_\text{bvh} \\ z_\text{bvh} \end{pmatrix}
+M_\text{NOKOV} = \underbrace{\begin{pmatrix}1&0&0\\0&0&-1\\0&1&0\end{pmatrix}}_{\text{Y-up→Z-up}} \cdot \underbrace{\begin{pmatrix}0&0&1\\1&0&0\\0&1&0\end{pmatrix}}_{Ry(\pi/2)} = \begin{pmatrix}0&0&1\\1&0&0\\0&1&0\end{pmatrix}
 $$
 
-即：
-- BVH `+Y`（竖直向上）→ 机器人 `+Z`（up）
-- BVH `+Z`（水平向前）→ 机器人 `−Y`（向后，因为 BVH forward 取反）
-- BVH `+X` 保持不变
+```yaml
+tpose_rotation_matrix:   # Y-up→Z-up base @ Ry(π/2)
+  - [0, 0, 1]
+  - [1, 0, 0]
+  - [0, 1, 0]
+```
 
-同时除以 100（cm → m）。
+#### LAFAN1（`*_fitting_lafan1.yaml`）
 
-### 适用范围
+Pelvis 在 LAFAN1 T-pose 中额外绕 X 轴旋转 π（`Rx(π)`），合并后：
 
-- **动作帧**（`load_bvh_file`）：每帧全局关节位置与方向均经此变换
-- **T-pose**（`get_tpose_positions`）：将 BVH offsets（Y-up, cm）变换到 Z-up metres
+$$
+M_\text{LAFAN1} = \underbrace{\begin{pmatrix}1&0&0\\0&0&-1\\0&1&0\end{pmatrix}}_{\text{Y-up→Z-up}} \cdot \underbrace{\begin{pmatrix}1&0&0\\0&-1&0\\0&0&-1\end{pmatrix}}_{Rx(\pi)} = \begin{pmatrix}1&0&0\\0&0&1\\0&-1&0\end{pmatrix}
+$$
 
-### NOKOV vs LAFAN1 的区别
+```yaml
+tpose_rotation_matrix:   # Y-up→Z-up base @ Rx(π)
+  - [1,  0, 0]
+  - [0,  0, 1]
+  - [0, -1, 0]
+```
 
-两者**使用完全相同的变换矩阵**，唯一区别是脚趾关节的骨骼命名：
+### 数学等价关系
+
+对 T-pose 关节位置而言，在根关节 FK 中旋转 Pelvis 与对所有输出位置后乘同一矩阵**完全等价**：
+
+$$
+p_\text{final} = M_\text{base} \cdot R_\text{pelvis} \cdot p_\text{bvh\_yup}
+$$
+
+因此 Pelvis 修正直接合并进 `tpose_rotation_matrix`，`pose_modifier` 中不再保留 Pelvis 条目。
+
+### NOKOV vs LAFAN1 的其他区别
 
 | 格式 | 左脚趾关节名 | 右脚趾关节名 |
 |---|---|---|
@@ -57,7 +83,6 @@ $$
 | LAFAN1 | `LeftToe` | `RightToe` |
 
 代码通过 `format="auto"/"lafan1"/"nokov"` 区分（`bvh_utils.load_bvh_file`）。
-坐标变换完全相同，因为两种 BVH 文件都使用标准 Y-up 坐标系和 cm 单位。
 
 ---
 
@@ -114,35 +139,37 @@ T-pose 的正确变换对形状拟合（`fit_smplx_shape_json_aniso.py`）至关
 
 | 管线 | 用途 | 变换矩阵 | 原始坐标系 | 变换后坐标系 |
 |---|---|---|---|---|
-| NOKOV BVH | 动作帧 + T-pose | `[[1,0,0],[0,0,-1],[0,1,0]]` | Y-up，cm | Z-up，m |
-| LAFAN1 BVH | 动作帧 + T-pose | `[[1,0,0],[0,0,-1],[0,1,0]]`（同上） | Y-up，cm | Z-up，m |
-| SMPLX 动作数据 | `load_smplx_frames` | `eye(3)`（单位矩阵） | Z-up，m（AMASS已是Z-up） | Z-up，m（不变） |
+| NOKOV BVH | 动作帧 | `[[1,0,0],[0,0,-1],[0,1,0]]` | Y-up，cm | Z-up，m |
+| NOKOV BVH | T-pose（含 Pelvis 修正） | `[[0,0,1],[1,0,0],[0,1,0]]` | Y-up，cm | Z-up，m |
+| LAFAN1 BVH | 动作帧 | `[[1,0,0],[0,0,-1],[0,1,0]]`（同 NOKOV） | Y-up，cm | Z-up，m |
+| LAFAN1 BVH | T-pose（含 Pelvis 修正） | `[[1,0,0],[0,0,1],[0,-1,0]]` | Y-up，cm | Z-up，m |
+| SMPLX 动作数据 | `load_smplx_frames` | `eye(3)`（单位矩阵） | Z-up，m（AMASS 已是 Z-up） | Z-up，m（不变） |
 | SMPLX T-pose | `get_smplx_tpose_positions` | `[[0,0,1],[1,0,0],[0,1,0]]` | Y-up，m（规范模型空间） | Z-up，m |
 
 ### 关键区别
 
-- **BVH 动作帧 vs BVH T-pose**：使用同一矩阵，因为 BVH offsets（T-pose 来源）与动作帧位置同属 Y-up cm 空间。
-- **SMPLX 动作帧 vs SMPLX T-pose**：使用**不同矩阵**，因为 AMASS 动作数据是 Z-up（FK 在世界坐标系下计算），而 T-pose 是在 Y-up 的规范模型空间下生成的（`global_orient=0`）。
-- **BVH vs SMPLX T-pose**：矩阵不同（`Y→Z` 的行列置换方式不同），但都完成 Y-up → Z-up 的转换；差异来自 BVH 和 SMPLX 的具体轴约定略有不同（BVH forward=+Z，SMPLX forward=+Z，但 lateral 轴相反）。
+- **BVH 动作帧 vs BVH T-pose**：矩阵不同。动作帧用固定基础矩阵；T-pose 额外合并了各格式的 Pelvis 朝向修正（存于 YAML `tpose_rotation_matrix`）。
+- **NOKOV vs LAFAN1 T-pose**：矩阵不同，因为两套骨骼的 Pelvis 初始朝向不同（NOKOV 需 Ry(π/2)，LAFAN1 需 Rx(π)）。
+- **SMPLX 动作帧 vs SMPLX T-pose**：使用**不同矩阵**，因为 AMASS 动作数据已是 Z-up，T-pose 在 Y-up 规范模型空间生成。
 
 ---
 
 ## 四、代码位置速查
 
-| 矩阵 | 文件 | 行号（参考） |
+| 矩阵 | 文件 | 位置 |
 |---|---|---|
 | BVH 动作帧变换 | `phc/utils/bvh_utils.py` | `load_bvh_file` 函数内 |
-| BVH T-pose 变换 | `phc/utils/bvh_utils.py` | `get_tpose_positions` 函数内 |
+| BVH T-pose 变换 | robot YAML `tpose_rotation_matrix` | 由 `fit_bvh_shape_json_aniso.py` 读取并传入 `get_tpose_positions(rotation_matrix=...)` |
 | SMPLX 动作帧变换 | `phc/utils/smplx_utils.py` | `_SMPLX_TO_ROBOT_MAT` |
 | SMPLX T-pose 变换 | `phc/utils/smplx_utils.py` | `_SMPLX_TPOSE_TO_ROBOT_MAT` |
 
 ---
 
-## 五、`smpl_pose_modifier`：关节局部旋转（T-pose 对齐）
+## 五、`pose_modifier`：关节局部旋转（T-pose 对齐）
 
 ### 与坐标变换矩阵的本质区别
 
-| | 坐标变换矩阵 | `smpl_pose_modifier` |
+| | 坐标变换矩阵 | `pose_modifier` |
 |---|---|---|
 | 作用对象 | **所有关节**，全局一次性施加 | **特定关节**，逐关节独立施加 |
 | 坐标空间 | 全局世界坐标系转换（Y-up ↔ Z-up） | 关节**局部父坐标系**内的旋转 |
@@ -154,15 +181,15 @@ T-pose 的正确变换对形状拟合（`fit_smplx_shape_json_aniso.py`）至关
 
 BVH 和 SMPLX 的 T-pose 都是**手臂水平伸展**（±X 方向），而 G1 机器人零姿态是**手臂自然下垂**。
 形状拟合通过比较参考骨骼向量来估算各轴缩放比例，若参考姿态与机器人零姿态不匹配，骨骼方向错误会导致拟合误差。
-`smpl_pose_modifier` 在生成 T-pose 时旋转指定关节，使参考姿态与机器人零姿态对齐。
+`pose_modifier` 在生成 T-pose 时旋转指定关节，使参考姿态与机器人零姿态对齐。
 
 ### 各管线的具体值（G1 机器人）
 
 #### NOKOV BVH（`unitree_g1_fitting_nokov.yaml`）
 
 ```yaml
-smpl_pose_modifier:
-  - Pelvis:     "[0, np.pi/2, 0]"       # BVH FK 根帧朝向修正
+# Pelvis 修正已合并进 tpose_rotation_matrix，此处不再保留
+pose_modifier:
   - L_Shoulder: "[0, 0, -np.pi/2]"      # 左臂：水平 +X → 向下 -Y（−90° 绕局部 Z）
   - R_Shoulder: "[0, 0,  np.pi/2]"      # 右臂：水平 -X → 向下 -Y（+90° 绕局部 Z）
   - L_Elbow:    "[0, -np.pi/2, 0]"      # 前臂与上臂对齐
@@ -172,8 +199,8 @@ smpl_pose_modifier:
 #### LAFAN1 BVH（`unitree_g1_fitting_lafan1.yaml`）
 
 ```yaml
-smpl_pose_modifier:
-  - Pelvis:     "[np.pi, 0, 0]"         # LAFAN1 根关节额外翻转
+# Pelvis 修正已合并进 tpose_rotation_matrix，此处不再保留
+pose_modifier:
   - L_Hip:      "[0, 0,  np.pi/2]"      # LAFAN1 局部 +X → 向下（腿部）
   - R_Hip:      "[0, 0,  np.pi/2]"
   - Spine1:     "[0, 0, -np.pi/2]"      # 脊柱链整体向上（传播到 Spine→Neck→Head）
@@ -192,7 +219,7 @@ NOKOV 与 LAFAN1 肩关节旋转角度不同（`-π/2` vs `π`），因为两套
 #### SMPLX（`unitree_g1_fitting_smplx.yaml`）
 
 ```yaml
-smpl_pose_modifier:
+pose_modifier:
   - L_Shoulder: "[0, 0, -np.pi/3]"      # 左臂：水平 → 斜下（−60°，非完全垂直）
   - R_Shoulder: "[0, 0,  np.pi/3]"      # 右臂：同理
   - L_Elbow:    "[0, -np.pi/2, 0]"

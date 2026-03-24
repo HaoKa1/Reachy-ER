@@ -292,7 +292,7 @@ def get_smplx_tpose_positions(npz_path: str, smplx_model_path: str,
                            e.g. {"L_Shoulder": [0, 0, -np.pi/2]}
                            Applied to body_pose before FK so the T-pose
                            matches the robot's zero pose (same role as
-                           smpl_pose_modifier in the BVH pipeline).
+                           pose_modifier in the BVH pipeline).
                            Root (Pelvis) is ignored — use _SMPLX_TO_ROBOT_MAT
                            for global orientation instead.
 

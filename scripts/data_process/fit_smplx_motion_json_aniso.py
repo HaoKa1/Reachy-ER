@@ -200,10 +200,11 @@ def compute_contact_mask(frames, left_foot="L_Toe", right_foot="R_Toe",
 # ---------------------------------------------------------------------------
 
 def process_motion(key_names, key_name_to_npzs, cfg, orig_cwd):
-    torch.set_num_threads(min(8, os.cpu_count() or 1))
-    device = torch.device("cpu")
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if device.type == "cpu":
+        torch.set_num_threads(min(8, os.cpu_count() or 1))
 
-    humanoid_fk              = Humanoid_Batch(cfg.robot)
+    humanoid_fk              = Humanoid_Batch(cfg.robot, device)
     num_augment_joint        = len(cfg.robot.extend_config)
     robot_joint_names_augment = humanoid_fk.body_names_augment
     robot_joint_pick          = [pair[0] for pair in cfg.robot.joint_matches]
@@ -333,6 +334,10 @@ def _fit_single(
 
     root_trans_offset = joints[:, 0, :].clone()   # (N, 3)
 
+    # Move reference tensors to the compute device
+    joints            = joints.to(device)
+    root_trans_offset = root_trans_offset.to(device)
+
     # ----------------------------------------------------------------- #
     #  Root heading from SMPL-X root orientation
     # ----------------------------------------------------------------- #
@@ -352,7 +357,7 @@ def _fit_single(
         torch.zeros((1, N, humanoid_fk.num_dof, 1), device=device),
         requires_grad=True,
     )
-    root_rot_new    = Variable(gt_root_rot.clone(), requires_grad=True)
+    root_rot_new    = Variable(gt_root_rot.clone().to(device), requires_grad=True)
     root_pos_offset = Variable(torch.zeros(1, 3,   device=device), requires_grad=True)
     optimizer       = torch.optim.Adam(
         [dof_pos_new, root_rot_new, root_pos_offset], lr=motion_lr
@@ -413,7 +418,7 @@ def _fit_single(
 
     try:
         combined_mesh = humanoid_fk.mesh_fk(
-            pose_aa_final[:, :1].detach(), root_trans_final[None, :1].detach()
+            pose_aa_final[:, :1].detach().cpu(), root_trans_final[None, :1].detach().cpu()
         )
         height_diff = np.asarray(combined_mesh.vertices)[..., 2].min()
     except Exception:
@@ -449,13 +454,13 @@ def _fit_single(
         "num_frames":        N,
         "dof_names":         humanoid_fk.dof_names,
         "smplx_joint_names": smpl_joint_pick,
-        "root_trans_offset": root_trans_final.squeeze().detach().numpy().tolist(),
-        "dof":               dof_pos_new.squeeze().detach().numpy().tolist(),
+        "root_trans_offset": root_trans_final.squeeze().detach().cpu().numpy().tolist(),
+        "dof":               dof_pos_new.squeeze().detach().cpu().numpy().tolist(),
         "root_rot":          sRot.from_rotvec(
-                                 root_rot_new.detach().numpy()
+                                 root_rot_new.detach().cpu().numpy()
                              ).as_quat().tolist(),
-        "ref_joints":        joints_aligned.detach().numpy().tolist(),
-        "local_body_pos":    local_body_pos.detach().numpy().tolist(),
+        "ref_joints":        joints_aligned.detach().cpu().numpy().tolist(),
+        "local_body_pos":    local_body_pos.detach().cpu().numpy().tolist(),
         "contact_mask":      contact_mask.tolist(),
     }
 

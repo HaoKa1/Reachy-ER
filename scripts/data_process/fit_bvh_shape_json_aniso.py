@@ -120,9 +120,9 @@ def _chain_scale_aniso(bvh_joints, root_scale, local_scale_3d, offset,
     return torch.cat(scaled, dim=1)  # (1, K, 3)
 
 
-def _build_pose_override(smpl_pose_modifier, smpl_to_bvh_mapping, available_joints):
+def _build_pose_override(pose_modifier, smpl_to_bvh_mapping, available_joints):
     pose_override = {}
-    for mod in (smpl_pose_modifier or []):
+    for mod in (pose_modifier or []):
         for smpl_name, aa_str in mod.items():
             if smpl_name not in smpl_to_bvh_mapping:
                 continue
@@ -170,12 +170,15 @@ def main(cfg: DictConfig) -> None:
     _bvh_raw       = read_bvh(bvh_file)
     available      = set(_bvh_raw.bones)
     mapping        = build_smpl_to_bvh_mapping(available)
-    smpl_mod       = getattr(cfg.robot, "smpl_pose_modifier", None) or []
+    smpl_mod       = getattr(cfg.robot, "pose_modifier", None) or []
     pose_override  = _build_pose_override(smpl_mod, mapping, available)
+    tpose_rot_cfg  = getattr(cfg.robot, "tpose_rotation_matrix", None)
+    tpose_rot_mat  = np.array(tpose_rot_cfg, dtype=np.float32) if tpose_rot_cfg is not None else None
     if pose_override:
         print(f"  Applying pose_modifier to: {list(pose_override.keys())}")
 
-    tpose_positions, bvh_bones = get_tpose_positions(bvh_file, pose_override=pose_override)
+    tpose_positions, bvh_bones = get_tpose_positions(bvh_file, pose_override=pose_override,
+                                                      rotation_matrix=tpose_rot_mat)
 
     bvh_joint_pick = [mapping[s] for s in smpl_joint_pick]
     bvh_joint_idx  = [bvh_bones.index(j) for j in bvh_joint_pick]

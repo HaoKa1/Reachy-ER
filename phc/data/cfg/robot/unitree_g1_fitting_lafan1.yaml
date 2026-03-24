@@ -79,7 +79,12 @@ joint_matches:
   - ["right_toe_link", "R_Toe"]
 
 
-smpl_pose_modifier:
+tpose_rotation_matrix:          # Y-up→Z-up base @ Rx(π): pelvis orientation correction baked in
+  - [1,  0, 0]
+  - [0,  0, 1]
+  - [0, -1, 0]
+
+pose_modifier:
   # LAFAN1 rest pose: all spine/limb bones point in local +X (horizontal in Z-up).
   # Each entry rotates the PARENT joint so that its bone points correctly:
   #   Legs:        local +X → -Z (downward)  → [0, 0, -pi/2]
@@ -91,7 +96,6 @@ smpl_pose_modifier:
   - Spine1: "[0, 0, -np.pi/2]"   # BVH Spine (first spine joint): one rotation propagates
                                  # through the entire chain (Spine1→Spine2→Neck→Head),
                                  # keeping all upward with only 6.6 deg residual tilt.
-  - Pelvis: "[np.pi, 0, 0]"
   - L_Shoulder: "[0, 0, np.pi]"
   - R_Shoulder: "[0, 0, np.pi]"
   - L_Elbow: "[0, 0, -np.pi/2]"

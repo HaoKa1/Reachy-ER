@@ -33,7 +33,7 @@ from tqdm import tqdm
 sys.path.append(os.getcwd())
 
 from phc.utils.torch_humanoid_batch import Humanoid_Batch
-from phc.utils.bvh_utils import load_bvh_file
+from phc.utils.bvh_utils import load_bvh_file, read_bvh, quat_fk as bvh_quat_fk
 import phc.utils.rotation_conversions as tRot
 
 import hydra
@@ -191,14 +191,98 @@ def compute_contact_mask(bvh_frames, left_foot='LeftFoot', right_foot='RightFoot
 
 
 # --------------------------------------------------------------------- #
+#  BVH rotation helpers
+# --------------------------------------------------------------------- #
+
+def _bvh_global_rot_robot_frame(bvh_file, tpose_rot_cfg):
+    """Return BVH global quaternions (N, J, 4) wxyz in robot world frame.
+
+    Steps:
+      1. Read BVH → compute global rotations via FK (Y-up BVH frame).
+      2. Apply the tpose_rotation_matrix coordinate transform so the
+         result lives in the same Z-up world frame as the robot FK.
+
+    The similarity transform for a rotation R is:
+        R_robot = T @ R_bvh @ T^T
+    In quaternion form (wxyz):
+        q_robot = q_T ⊗ q_bvh ⊗ q_T^{-1}
+    """
+    anim = read_bvh(bvh_file)
+    global_rot, _ = bvh_quat_fk(anim.quats, anim.pos, anim.parents)
+    # global_rot: (N, J, 4) wxyz in BVH Y-up frame
+
+    if tpose_rot_cfg is not None:
+        tpose_mat = np.array(tpose_rot_cfg, dtype=np.float64)
+        q_xyzw = sRot.from_matrix(tpose_mat).as_quat()
+        q_coord = torch.tensor(
+            [q_xyzw[3], q_xyzw[0], q_xyzw[1], q_xyzw[2]], dtype=torch.float32
+        )  # wxyz
+    else:
+        q_coord = torch.tensor([1.0, 0.0, 0.0, 0.0])
+    q_coord_inv = tRot.quaternion_invert(q_coord.unsqueeze(0)).squeeze(0)
+
+    t = torch.from_numpy(global_rot).float()          # (N, J, 4)
+    N, J = t.shape[:2]
+    qc  = q_coord.view(1, 1, 4).expand(N, J, 4)
+    qci = q_coord_inv.view(1, 1, 4).expand(N, J, 4)
+    world_rot = tRot.quaternion_multiply(
+        tRot.quaternion_multiply(qc, t), qci
+    )                                                  # (N, J, 4) wxyz
+    return world_rot, anim
+
+
+def _build_rot_pairs(smpl_joint_pick, robot_joint_pick,
+                     humanoid_fk, mapping, anim):
+    """Build (robot_body_idx, bvh_joint_idx) pairs for the rotation loss.
+
+    For hip joints, we use the yaw link (distal end of the 3-DOF chain)
+    instead of the pitch link used for position matching.  This makes the
+    loss sensitive to all three hip DOF, especially yaw.
+    """
+    # Map SMPL hip joints to the yaw-link body (end of hip chain).
+    # Recognises two naming conventions:
+    #   "hip_yaw"    — Unitree G1 / H1 style  (left_hip_yaw_link)
+    #   "hip_z_link" — CR1 style               (left_hip_z_link)
+    rot_body_override = {}
+    for body_name in humanoid_fk.body_names_augment:
+        if "hip_yaw" in body_name or "hip_z_link" in body_name:
+            side = "R" if "right" in body_name else "L"
+            rot_body_override[f"{side}_Hip"] = body_name
+
+    pairs = []
+    for smpl_name, robot_pos_body in zip(smpl_joint_pick, robot_joint_pick):
+        robot_body = rot_body_override.get(smpl_name, robot_pos_body)
+        if robot_body not in humanoid_fk.body_names_augment:
+            continue
+        robot_body_idx = humanoid_fk.body_names_augment.index(robot_body)
+
+        bvh_name = mapping.get(smpl_name)
+        if bvh_name is None or bvh_name not in anim.bones:
+            continue
+        bvh_j_idx = anim.bones.index(bvh_name)
+
+        pairs.append((robot_body_idx, bvh_j_idx))
+    return pairs
+
+
+def _build_body_to_dof_idx(humanoid_fk) -> dict:
+    """Return {body_name: dof_index} for all actuated bodies."""
+    return {
+        humanoid_fk.body_names[int(bi)]: di
+        for di, bi in enumerate(humanoid_fk.actuated_joints_idx)
+    }
+
+
+# --------------------------------------------------------------------- #
 #  Core fitting function
 # --------------------------------------------------------------------- #
 
 def process_motion(key_names, key_name_to_bvhs, cfg, orig_cwd):
-    torch.set_num_threads(min(8, os.cpu_count() or 1))
-    device = torch.device("cpu")
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if device.type == "cpu":
+        torch.set_num_threads(min(8, os.cpu_count() or 1))
 
-    humanoid_fk = Humanoid_Batch(cfg.robot)
+    humanoid_fk = Humanoid_Batch(cfg.robot, device)
     num_augment_joint = len(cfg.robot.extend_config)
     robot_joint_names_augment = humanoid_fk.body_names_augment
     robot_joint_pick     = [pair[0] for pair in cfg.robot.joint_matches]
@@ -217,8 +301,33 @@ def process_motion(key_names, key_name_to_bvhs, cfg, orig_cwd):
     bvh_format  = cfg.bvh_format
     output_base = cfg.output
     vel_weight  = cfg.get("vel_weight", 0.005)
+    rot_weight  = cfg.get("rot_weight", 1.0)
     motion_fps  = cfg.get("motion_fps", 50)
     motion_lr   = cfg.get("motion_lr", 0.02)
+
+    # ── Waist / hip DOF indices (robot-specific, built once) ─────────────
+    body_to_dof = _build_body_to_dof_idx(humanoid_fk)
+
+    # Waist: all three torso DOFs — yaw (waist_z), lateral (waist_x), pitch (body)
+    _waist_bodies = ["waist_z_link", "waist_x_link", "body"]
+    waist_dof_idx = [body_to_dof[n] for n in _waist_bodies if n in body_to_dof]
+
+    # Hip lateral/rotation: adduction (hip_x) and yaw (hip_z) for both legs.
+    # hip_y (flexion/extension) is intentionally excluded so walking is unrestricted.
+    _hip_lat_bodies = ["left_hip_x_link",  "left_hip_z_link",
+                       "right_hip_x_link", "right_hip_z_link"]
+    hip_lat_dof_idx = [body_to_dof[n] for n in _hip_lat_bodies if n in body_to_dof]
+
+    if waist_dof_idx:
+        print(f"Waist DOF indices:   {waist_dof_idx}  "
+              f"({[n for n in _waist_bodies if n in body_to_dof]})")
+    if hip_lat_dof_idx:
+        print(f"Hip lat DOF indices: {hip_lat_dof_idx}  "
+              f"({[n for n in _hip_lat_bodies if n in body_to_dof]})")
+
+    waist_weight    = cfg.get("waist_weight",    0.02)
+    waist_theta_max = cfg.get("waist_theta_max", 0.25)   # ~14°: gate threshold
+    hip_lat_weight  = cfg.get("hip_lat_weight",  0.02)
 
     pbar = tqdm(key_names, desc="fitting", position=0)
     for data_key in pbar:
@@ -242,8 +351,14 @@ def process_motion(key_names, key_name_to_bvhs, cfg, orig_cwd):
                 robot_humanoid_type=robot_type,
                 output_base=output_base,
                 vel_weight=vel_weight,
+                rot_weight=rot_weight,
                 motion_fps=motion_fps,
                 motion_lr=motion_lr,
+                waist_dof_idx=waist_dof_idx,
+                waist_weight=waist_weight,
+                waist_theta_max=waist_theta_max,
+                hip_lat_dof_idx=hip_lat_dof_idx,
+                hip_lat_weight=hip_lat_weight,
             )
         except Exception as e:
             print(f"Error '{data_key}': {e}")
@@ -258,7 +373,9 @@ def _fit_single(
     parent_idx, topo_order,
     fitting_iterations, device,
     robot_humanoid_type, output_base,
-    vel_weight=0.005, motion_fps=50, motion_lr=0.02,
+    vel_weight=0.005, rot_weight=1.0, motion_fps=50, motion_lr=0.02,
+    waist_dof_idx=None, waist_weight=0.02, waist_theta_max=0.25,
+    hip_lat_dof_idx=None, hip_lat_weight=0.02,
 ):
     # ----------------------------------------------------------------- #
     #  Load per-BVH shape JSON
@@ -292,6 +409,11 @@ def _fit_single(
     available_joints = set(bvh_frames[0].keys())
     mapping = build_smpl_to_bvh_mapping(available_joints)
 
+    # BVH global rotations in robot world frame (for rotation velocity loss)
+    tpose_rot_cfg = getattr(humanoid_fk.cfg, "tpose_rotation_matrix", None)
+    bvh_world_rot, bvh_anim = _bvh_global_rot_robot_frame(bvh_file, tpose_rot_cfg)
+    # bvh_world_rot: (N, J, 4) wxyz, constant tensor (no grad)
+
     bvh_joint_pick = []
     for sname in smpl_joint_pick:
         if sname not in mapping:
@@ -302,6 +424,11 @@ def _fit_single(
     total_frames = len(bvh_frames)
     if total_frames < 10:
         raise ValueError(f"Too few frames ({total_frames}). Need at least 10.")
+
+    # (robot_body_idx, bvh_joint_idx) pairs used in the rotation velocity loss
+    rot_pairs = _build_rot_pairs(
+        smpl_joint_pick, robot_joint_pick, humanoid_fk, mapping, bvh_anim
+    )
 
     contact_mask = compute_contact_mask(bvh_frames)   # (N, 2)
 
@@ -329,6 +456,11 @@ def _fit_single(
 
     root_trans_offset = joints[:, 0, :].clone()   # (N, 3)
 
+    # Move reference tensors to the compute device
+    joints            = joints.to(device)
+    root_trans_offset = root_trans_offset.to(device)
+    bvh_world_rot     = bvh_world_rot.to(device)
+
     # ----------------------------------------------------------------- #
     #  Root heading from BVH
     # ----------------------------------------------------------------- #
@@ -345,7 +477,7 @@ def _fit_single(
     # ----------------------------------------------------------------- #
     dof_pos_new     = Variable(torch.zeros((1, N, humanoid_fk.num_dof, 1), device=device),
                                requires_grad=True)
-    root_rot_new    = Variable(gt_root_rot.clone(),           requires_grad=True)
+    root_rot_new    = Variable(gt_root_rot.clone().to(device), requires_grad=True)
     root_pos_offset = Variable(torch.zeros(1, 3, device=device), requires_grad=True)
     optimizer = torch.optim.Adam([dof_pos_new, root_rot_new, root_pos_offset], lr=motion_lr)
 
@@ -372,6 +504,59 @@ def _fit_single(
         loss = diff.norm(dim=-1).mean() + 0.01 * torch.mean(torch.square(dof_pos_new))
         dof_vel = (dof_pos_new[:, 1:, :, :] - dof_pos_new[:, :-1, :, :]) / dt
         loss = loss + vel_weight * torch.mean(dof_vel ** 2)
+
+        # ── Waist stability loss ──────────────────────────────────────
+        # Penalises oscillation near upright (|θ| < waist_theta_max).
+        # Gate = clamp(1 - |θ|/θ_max, 0, 1): full penalty near zero,
+        # fades to zero for large bending, so intentional motions are free.
+        if waist_dof_idx:
+            w_dof = dof_pos_new[0, :, waist_dof_idx, 0]           # (N, n_waist)
+            gate  = torch.clamp(1.0 - w_dof.abs() / waist_theta_max, min=0.0)
+            loss  = loss + waist_weight * (gate * w_dof).pow(2).mean()
+
+        # ── Hip lateral / rotation loss ───────────────────────────────
+        # Soft L2 on hip_x (adduction) and hip_z (yaw) to keep legs in
+        # neutral stance.  hip_y (flexion) is excluded so walking/running
+        # is unrestricted.
+        if hip_lat_dof_idx:
+            h_dof = dof_pos_new[0, :, hip_lat_dof_idx, 0]         # (N, n_hip_lat)
+            loss  = loss + hip_lat_weight * h_dof.pow(2).mean()
+
+        # ── Rotation velocity loss ────────────────────────────────────
+        # Penalises frame-to-frame rotation changes that disagree with
+        # the BVH reference.  Using *velocity* (delta between adjacent
+        # frames) avoids the need for T-pose alignment and is robust to
+        # any constant heading offset between BVH and robot world frames.
+        #
+        # Loss per joint pair:
+        #   delta[t] = q[t-1]^{-1} ⊗ q[t]   (rotation from t-1 to t)
+        #   geodesic  = 1 - |delta_robot · delta_bvh|   ∈ [0, 1]
+        #   (0 when velocities match, 1 when they are 180° apart)
+        if rot_weight > 0 and rot_pairs:
+            fk_rot_raw = (fk_return.global_rotation_extend
+                          if num_augment_joint > 0
+                          else fk_return.global_rotation)
+            # fk_rot_raw: (1, N, B, 4) xyzw  →  (N, B, 4) wxyz
+            fk_rot_wxyz = tRot.xyzw_to_wxyz(fk_rot_raw[0])
+
+            rv_loss = torch.zeros(1, device=device)
+            for robot_idx, bvh_idx in rot_pairs:
+                q_robot = fk_rot_wxyz[:, robot_idx]              # (N, 4)
+                q_bvh   = bvh_world_rot[:, bvh_idx]              # (N, 4) already on device
+
+                delta_robot = tRot.quaternion_multiply(
+                    tRot.quaternion_invert(q_robot[:-1]), q_robot[1:]
+                )                                                 # (N-1, 4)
+                delta_bvh = tRot.quaternion_multiply(
+                    tRot.quaternion_invert(q_bvh[:-1]), q_bvh[1:]
+                )                                                 # (N-1, 4)
+
+                # |cos(half-angle between the two delta rotations)|
+                dot = (delta_robot * delta_bvh).sum(dim=-1).abs().clamp(0, 1)
+                rv_loss = rv_loss + (1.0 - dot).mean()
+
+            loss = loss + rot_weight * (rv_loss / len(rot_pairs))
+
         iter_bar.set_postfix(loss=f"{loss.item()*1000:.2f}mm")
 
         optimizer.zero_grad()
@@ -402,7 +587,7 @@ def _fit_single(
 
     try:
         combined_mesh = humanoid_fk.mesh_fk(
-            pose_aa_final[:, :1].detach(), root_trans_final[None, :1].detach()
+            pose_aa_final[:, :1].detach().cpu(), root_trans_final[None, :1].detach().cpu()
         )
         height_diff = np.asarray(combined_mesh.vertices)[..., 2].min()
     except Exception:
@@ -437,11 +622,11 @@ def _fit_single(
         "num_frames": N,
         "dof_names": humanoid_fk.dof_names,
         "bvh_joint_names": bvh_joint_pick,
-        "root_trans_offset": root_trans_final.squeeze().detach().numpy().tolist(),
-        "dof": dof_pos_new.squeeze().detach().numpy().tolist(),
-        "root_rot": sRot.from_rotvec(root_rot_new.detach().numpy()).as_quat().tolist(),
-        "ref_joints": joints_aligned.detach().numpy().tolist(),
-        "local_body_pos": local_body_pos.detach().numpy().tolist(),
+        "root_trans_offset": root_trans_final.squeeze().detach().cpu().numpy().tolist(),
+        "dof": dof_pos_new.squeeze().detach().cpu().numpy().tolist(),
+        "root_rot": sRot.from_rotvec(root_rot_new.detach().cpu().numpy()).as_quat().tolist(),
+        "ref_joints": joints_aligned.detach().cpu().numpy().tolist(),
+        "local_body_pos": local_body_pos.detach().cpu().numpy().tolist(),
         "contact_mask": contact_mask.tolist(),
     }
 
