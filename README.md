@@ -49,7 +49,7 @@
 
 | 日期 | 内容 |
 |------|------|
-| 2026-03-25 | SMPL-X 形体拟合改为全局共享（`smplx_shape.json`，一次拟合）；动作拟合引入 GPU 批量优化：多文件沿 batch 维度合并，单次 `fk_batch` 覆盖 B 个文件，`fit_smplx_batch.py` 改为同进程直接调用（避免重复模型加载）；默认 `batch_size=32`，实测 N=500 帧时吞吐约 400 files/s（提速 ~11×） |
+| 2026-03-25 | SMPL-X 形体拟合改为全局共享（`smplx_shape.json`，一次拟合）；动作拟合引入 GPU 批量优化：多文件沿 batch 维度合并，单次 `fk_batch` 覆盖 B 个文件，`fit_smplx_batch.py` 改为同进程直接调用（避免重复模型加载）；默认 `batch_size=32`，实测 N=500 帧时吞吐约 400 files/s（提速 ~11×）；输出路径改为镜像 `data/` 目录结构（BVH/SMPL-X 统一）；修复 `fit_smplx_batch.py` 未递归搜索子目录及误过滤动作文件的 bug；SMPL-X 加载性能优化：body model 按 gender/num_betas 缓存（每数据集只加载一次）、重采样改为向量化 Slerp + interp1d、新增 `load_smplx_arrays` 跳过 frame-dict 中间格式；动作拟合新增腾空帧预筛选（最低关节 >0.5m 且占比 >20% 自动跳过） |
 | 2026-03-24 | Pytorch迭代拟合迁移至GPU执行，提升拟合速度；新增 `merge_motion_json.py`：多动作 JSON 合并，支持 XY+朝向对齐、平滑过渡插值（每侧默认 75 帧）；非 50fps 文件自动跳过；`fit_batch.py` 重命名为 `fit_bvh_batch.py`；新增 `fit_smplx_batch.py` SMPL-X 批量流水线 |
 | 2026-03-23 | 新增 `cr1_fitting_smplx.yaml`；BVH 配置新增 `tpose_rotation_matrix`，将 Pelvis 朝向修正矩阵与基础 Y-up→Z-up 矩阵合并，并从 `pose_modifier` 中移除 Pelvis 条目；修复 SMPLX T-pose 朝向 bug（`_SMPLX_TPOSE_TO_ROBOT_MAT`）；新增 `docs/COORD_TRANSFORMS.md`；新增 SMPLX 数据管线：`fit_smplx_shape_json_aniso.py`、`fit_smplx_motion_json_aniso.py`、`fit_smplx_run.py`；新增 `smplx_utils.py`、`unitree_g1_fitting_smplx.yaml`、`smplx_joint_mapping.yaml` |
 | 2026-03-20 | 将 `unitree_g1_fitting.yaml` 拆分为 `unitree_g1_fitting_nokov.yaml` 和 `unitree_g1_fitting_lafan1.yaml`；可视化直接复用 fitting config；修复三处历史代码冲突 |
@@ -99,11 +99,12 @@ simple-PHC/
 │   └── smplx/                                # 输入 SMPL-X NPZ 文件（按数据集分子目录）
 ├── output/
 │   └── <robot_type>/
-│       ├── shape/                            # 形体拟合 JSON
-│       │   ├── {bvh_stem}_shape.json         # BVH 流：每文件独立
-│       │   └── smplx_shape.json              # SMPL-X 流：全局共享（一次拟合）
-│       └── motion/                           # 动作拟合结果
-│           └── {stem}.json
+│       ├── shape/                            # 形体拟合 JSON（镜像 data/ 目录结构）
+│       │   ├── nokov/general/walk_shape.json # BVH 流：每文件独立，路径与 data/ 对应
+│       │   └── smplx/smplx_shape.json        # SMPL-X 流：全局共享（一次拟合）
+│       └── motion/                           # 动作拟合结果（镜像 data/ 目录结构）
+│           ├── nokov/general/walk.json        # BVH 流
+│           └── smplx/AMASS/CMU/01/walk.json  # SMPL-X 流
 ├── docs/retargeting.md
 └── requirement.txt
 ```
@@ -170,7 +171,7 @@ L = ||robot_FK_joints - chain_aniso(BVH)||²
   + 0.01  * ||mean(log(scale_3d))||²     # 体积守恒（各轴几何平均 ≈ 1）
 ```
 
-**输出**：`output/<robot_type>/shape/{bvh_stem}_shape.json`（每个 BVH 文件独立）
+**输出**：`output/<robot_type>/shape/<data_key>_shape.json`（路径镜像 `data/` 目录结构，每个 BVH 文件独立）
 
 ---
 
@@ -191,9 +192,11 @@ L = ||robot_FK_joints - chain_aniso(BVH)||²
 L = ||robot_FK_joints - chain_aniso(BVH)|| + 0.01*||DOF||² + vel_weight*||ΔDOF/dt||²
 ```
 
+**预筛选**：加载后自动检测腾空帧（最低关节 Z > 0.5m），若占比超过 20% 则跳过该文件（适用于 SMPL-X 流，过滤翻转、倒立等非行走动作）
+
 **后处理**：高斯平滑 → 关节限位钳制 → `mesh_fk` 落地对齐
 
-**输出**：`output/<robot_type>/motion/{bvh_stem}.json`
+**输出**：`output/<robot_type>/motion/<data_key>.json`（路径镜像 `data/` 目录结构）
 
 ---
 
@@ -259,9 +262,9 @@ python scripts/data_process/fit_bvh_shape_json_aniso.py \
 |------|--------|------|
 | `train_iterations` | `3000` | Adam 迭代次数 |
 | `vis` | `true` | 拟合后显示 3D 骨骼对比图及各关节误差 |
-| `output` | 自动 | 自定义输出路径（默认 `output/{robot_type}/shape/{bvh_stem}_shape.json`）|
+| `output` | 自动 | 自定义输出路径（默认 `output/{robot_type}/shape/<data_key>_shape.json`，路径镜像 `data/`）|
 
-输出：`output/<robot_type>/shape/<bvh_stem>_shape.json`
+输出：`output/<robot_type>/shape/<data_key>_shape.json`
 
 ---
 ### BVH 形体拟合可视化（vis_shape.py）
@@ -297,9 +300,9 @@ python scripts/data_process/fit_bvh_motion_json_aniso.py \
 | `fitting_iterations` | `500` | Adam 迭代次数 |
 | `vel_weight` | `0.005` | 关节角速度惩罚权重 |
 | `motion_fps` | `50` | 帧率（用于速度惩罚，应与 BVH 一致）|
-| `output` | 自动 | 自定义输出目录（默认 `output/{robot_type}/motion/`）|
+| `output` | 自动 | 自定义输出目录（默认 `output/{robot_type}/motion/`，路径镜像 `data/`）|
 
-输出：`output/<robot_type>/motion/<bvh_stem>.json`
+输出：`output/<robot_type>/motion/<data_key>.json`
 
 ---
 
@@ -340,7 +343,7 @@ python scripts/data_process/fit_smplx_shape_json_aniso.py \
 | `train_iterations` | `3000` | Adam 迭代次数 |
 | `vis` | `true` | 拟合后显示 3D 骨骼对比图 |
 | `smplx_model_path` | `data/assets/body_models` | SMPL-X 模型目录 |
-| `output` | 自动 | 自定义输出路径（默认 `output/{robot_type}/shape/smplx_shape.json`）|
+| `output` | 自动 | 自定义输出路径（默认 `output/{robot_type}/shape/smplx/smplx_shape.json`）|
 
 与 BVH 形体拟合的核心区别：参考骨骼不来自 BVH T-pose，而是由 SMPL-X 前向模型用 `betas` 参数计算得到的 T-pose 关节位置，体型参数直接编码在数据中，无需额外推导。
 
@@ -365,9 +368,9 @@ python scripts/data_process/fit_smplx_motion_json_aniso.py \
 | `motion_fps` | `50` | 目标帧率（同时作为速度惩罚归一化基准）|
 | `motion_lr` | `0.02` | Adam 学习率 |
 | `smplx_model_path` | `data/assets/body_models` | SMPL-X 模型目录 |
-| `output` | 自动 | 自定义输出目录（默认 `output/{robot_type}/motion/`）|
+| `output` | 自动 | 自定义输出目录（默认 `output/{robot_type}/motion/smplx/`）|
 
-输出：`output/<robot_type>/motion/<npz_stem>.json`
+输出：`output/<robot_type>/motion/smplx/<data_key>.json`（路径镜像 `data/smplx/` 目录结构）
 
 ---
 
@@ -437,7 +440,7 @@ python scripts/fit_bvh_batch.py \
 
 ### SMPL-X 批量流水线（无可视化）
 
-主进程先执行**一次**形体拟合（生成 `smplx_shape.json`），随后所有动作拟合任务并行运行共享该结果。
+主进程先执行**一次**形体拟合（生成 `smplx_shape.json`），随后在**同一进程内**以 GPU 批量优化方式完成所有动作拟合：每批 `batch_size` 个文件沿 batch 维度合并，单次 `fk_batch + backward` 覆盖整批文件，显著提升 GPU 利用率。NPZ 文件递归搜索 `npz_dir` 的所有子目录，`neutral_stagei.npz` 自动跳过。
 
 ```bash
 python scripts/fit_smplx_batch.py \
