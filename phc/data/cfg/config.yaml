@@ -62,6 +62,8 @@ output: null
 robot_vis: null      # override vis robot config name (default: strip _fitting from robot)
 force_shape: false   # skip shape fitting if per-BVH shape JSON already exists
 num_workers: 10      # fit_batch.py parallel worker count
+batch_size: 32       # fit_smplx_batch.py / fit_smplx_motion: files per GPU batch
+shape_npz: null      # fit_smplx_batch.py: NPZ used for shape fitting (default: first file)
 
 hydra:
   job:

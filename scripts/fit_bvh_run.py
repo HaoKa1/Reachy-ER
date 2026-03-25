@@ -54,10 +54,18 @@ def main(cfg: DictConfig) -> None:
 
     vis_robot = cfg.get("robot_vis") or robot_cfg
 
-    # ── Output paths (per-BVH shape JSON) ─────────────────────────────────
-    shape_json  = os.path.join(orig_cwd, f"output/{robot_type}/shape/{bvh_stem}_shape.json")
-    motion_dir  = os.path.join(orig_cwd, f"output/{robot_type}/motion")
-    motion_json = os.path.join(motion_dir, f"{bvh_stem}.json")
+    # ── Output paths ───────────────────────────────────────────────────────
+    # Derive relative path from data/ to mirror directory structure in output/
+    try:
+        data_key = str(Path(bvh_file).relative_to(
+            os.path.join(orig_cwd, "data")).with_suffix(""))
+    except ValueError:
+        data_key = bvh_stem
+
+    shape_json  = os.path.join(orig_cwd, "output", robot_type, "shape",
+                               f"{data_key}_shape.json")
+    motion_dir  = os.path.join(orig_cwd, "output", robot_type, "motion")
+    motion_json = os.path.join(motion_dir, f"{data_key}.json")
 
     force_shape = bool(cfg.get("force_shape", False))
     do_vis      = bool(cfg.vis)

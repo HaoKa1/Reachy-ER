@@ -118,7 +118,7 @@ def main(cfg : DictConfig) -> None:
                 "dof":               np.array(j["dof"]),
                 "root_trans_offset": np.array(j["root_trans_offset"]),
                 "root_rot":          np.array(j["root_rot"]),
-                "bvh_joints":        np.array(j["bvh_joints"]),
+                "bvh_joints":        np.array(j["ref_joints"]),
             }
         print(f"Loaded {len(motion_data)} motions, FPS={motion_fps}")
 

@@ -67,11 +67,18 @@ def main(cfg: DictConfig) -> None:
                                 "phc/data/assets/body_models/smplx")
 
     # ── Output paths ──────────────────────────────────────────────────────
-    shape_json  = os.path.join(
-        orig_cwd, f"output/{robot_type}/shape/{npz_stem}_shape.json"
+    # Shape: shared across all NPZ files, always under shape/smplx/
+    shape_json = os.path.join(
+        orig_cwd, "output", robot_type, "shape", "smplx", "smplx_shape.json"
     )
-    motion_dir  = os.path.join(orig_cwd, f"output/{robot_type}/motion")
-    motion_json = os.path.join(motion_dir, f"{npz_stem}.json")
+    # Motion: mirror data/smplx/ directory structure under motion/smplx/
+    try:
+        data_key = str(Path(npz_file).relative_to(
+            os.path.join(orig_cwd, "data", "smplx")).with_suffix(""))
+    except ValueError:
+        data_key = npz_stem
+    motion_dir  = os.path.join(orig_cwd, "output", robot_type, "motion", "smplx")
+    motion_json = os.path.join(motion_dir, f"{data_key}.json")
 
     force_shape = bool(cfg.get("force_shape", False))
     do_vis      = bool(cfg.vis)

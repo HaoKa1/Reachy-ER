@@ -372,8 +372,14 @@ def main(cfg: DictConfig) -> None:
     #  7. Save JSON
     # ----------------------------------------------------------------- #
     if output_path is None:
-        bvh_stem = Path(bvh_file).stem
-        output_path = f"output/{cfg.robot.humanoid_type}/shape/{bvh_stem}_shape.json"
+        try:
+            data_key = str(Path(bvh_file).relative_to(
+                os.path.join(orig_cwd, "data")).with_suffix(""))
+        except ValueError:
+            data_key = Path(bvh_file).stem
+        output_path = os.path.join(
+            orig_cwd, f"output/{cfg.robot.humanoid_type}/shape/{data_key}_shape.json"
+        )
 
     out_dir = os.path.dirname(output_path)
     if out_dir:

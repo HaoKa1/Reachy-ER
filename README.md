@@ -49,6 +49,7 @@
 
 | 日期 | 内容 |
 |------|------|
+| 2026-03-25 | SMPL-X 形体拟合改为全局共享（`smplx_shape.json`，一次拟合）；动作拟合引入 GPU 批量优化：多文件沿 batch 维度合并，单次 `fk_batch` 覆盖 B 个文件，`fit_smplx_batch.py` 改为同进程直接调用（避免重复模型加载）；默认 `batch_size=32`，实测 N=500 帧时吞吐约 400 files/s（提速 ~11×） |
 | 2026-03-24 | Pytorch迭代拟合迁移至GPU执行，提升拟合速度；新增 `merge_motion_json.py`：多动作 JSON 合并，支持 XY+朝向对齐、平滑过渡插值（每侧默认 75 帧）；非 50fps 文件自动跳过；`fit_batch.py` 重命名为 `fit_bvh_batch.py`；新增 `fit_smplx_batch.py` SMPL-X 批量流水线 |
 | 2026-03-23 | 新增 `cr1_fitting_smplx.yaml`；BVH 配置新增 `tpose_rotation_matrix`，将 Pelvis 朝向修正矩阵与基础 Y-up→Z-up 矩阵合并，并从 `pose_modifier` 中移除 Pelvis 条目；修复 SMPLX T-pose 朝向 bug（`_SMPLX_TPOSE_TO_ROBOT_MAT`）；新增 `docs/COORD_TRANSFORMS.md`；新增 SMPLX 数据管线：`fit_smplx_shape_json_aniso.py`、`fit_smplx_motion_json_aniso.py`、`fit_smplx_run.py`；新增 `smplx_utils.py`、`unitree_g1_fitting_smplx.yaml`、`smplx_joint_mapping.yaml` |
 | 2026-03-20 | 将 `unitree_g1_fitting.yaml` 拆分为 `unitree_g1_fitting_nokov.yaml` 和 `unitree_g1_fitting_lafan1.yaml`；可视化直接复用 fitting config；修复三处历史代码冲突 |
@@ -98,8 +99,9 @@ simple-PHC/
 │   └── smplx/                                # 输入 SMPL-X NPZ 文件（按数据集分子目录）
 ├── output/
 │   └── <robot_type>/
-│       ├── shape/                            # 每个文件独立形体 JSON
-│       │   └── {stem}_shape.json
+│       ├── shape/                            # 形体拟合 JSON
+│       │   ├── {bvh_stem}_shape.json         # BVH 流：每文件独立
+│       │   └── smplx_shape.json              # SMPL-X 流：全局共享（一次拟合）
 │       └── motion/                           # 动作拟合结果
 │           └── {stem}.json
 ├── docs/retargeting.md
@@ -338,15 +340,17 @@ python scripts/data_process/fit_smplx_shape_json_aniso.py \
 | `train_iterations` | `3000` | Adam 迭代次数 |
 | `vis` | `true` | 拟合后显示 3D 骨骼对比图 |
 | `smplx_model_path` | `data/assets/body_models` | SMPL-X 模型目录 |
-| `output` | 自动 | 自定义输出路径（默认 `output/{robot_type}/shape/{npz_stem}_shape.json`）|
+| `output` | 自动 | 自定义输出路径（默认 `output/{robot_type}/shape/smplx_shape.json`）|
 
 与 BVH 形体拟合的核心区别：参考骨骼不来自 BVH T-pose，而是由 SMPL-X 前向模型用 `betas` 参数计算得到的 T-pose 关节位置，体型参数直接编码在数据中，无需额外推导。
+
+> **注意**：同一 SMPL-X 数据集的所有 NPZ 文件共享相同的体型参数，因此形体拟合结果 `smplx_shape.json` **全局共享，只需运行一次**，无需对每个 NPZ 单独拟合。
 
 ---
 
 ### SMPL-X 单独运行动作拟合
 
-需先对同一 NPZ 文件运行形体拟合，shape JSON 路径自动推导。
+需先运行形体拟合生成 `smplx_shape.json`，路径自动推导（`output/{robot_type}/shape/smplx_shape.json`）。
 
 ```bash
 python scripts/data_process/fit_smplx_motion_json_aniso.py \
@@ -375,7 +379,7 @@ python scripts/fit_smplx_run.py \
     npz_file=data/smplx/ACCAD/Female1Walking_c3d/B1_-_stand_to_walk_stageii.npz
 ```
 
-形体 JSON 已存在时自动跳过形体拟合（增量处理）。
+`smplx_shape.json` 已存在时自动跳过形体拟合（增量处理）。
 
 | 参数 | 默认值 | 说明 |
 |------|--------|------|
@@ -433,6 +437,8 @@ python scripts/fit_bvh_batch.py \
 
 ### SMPL-X 批量流水线（无可视化）
 
+主进程先执行**一次**形体拟合（生成 `smplx_shape.json`），随后所有动作拟合任务并行运行共享该结果。
+
 ```bash
 python scripts/fit_smplx_batch.py \
     robot=cr1_fitting_smplx \
@@ -441,8 +447,9 @@ python scripts/fit_smplx_batch.py \
 
 | 参数 | 默认值 | 说明 |
 |------|--------|------|
-| `num_workers` | `10` | 并行进程数 |
+| `batch_size` | `32` | 每批并行处理的文件数（N≥500帧时近乎最优，短序列也有 18× 加速）|
 | `force_shape` | `false` | 强制重新运行形体拟合 |
+| `shape_npz` | 第一个 NPZ | 指定用于形体拟合的 NPZ 文件（不指定则取目录中第一个）|
 | `smplx_model_path` | `phc/data/assets/body_models/smplx` | SMPL-X 模型目录 |
 
 ---
@@ -468,12 +475,22 @@ python scripts/data_process/merge_motion_json.py \
     --output    output/cr1/merged.json
 ```
 
+递归合并子目录（适用于 SMPL-X 按数据集分层存放的输出）：
+
+```bash
+python scripts/data_process/merge_motion_json.py \
+    --input_dir output/cr1/motion/smplx/AMASS/CMU \
+    --output    output/cr1/merged_cmu.json \
+    --recursive
+```
+
 | 参数 | 默认值 | 说明 |
 |------|--------|------|
 | `--input_dir` | 必填 | 包含动作 JSON 文件的目录 |
 | `--output` | 必填 | 合并输出 JSON 路径 |
 | `--n_trans` | `75` | 每侧过渡帧数（共 150 帧/边界，对应 1.5 秒@50fps）|
 | `--sort` | `alpha` | clip 排序方式：`alpha`（文件名升序）/ `mtime`（修改时间）|
+| `--recursive` | 否 | 递归搜索所有子目录中的 JSON 文件 |
 
 ### 合并后 JSON 的额外字段
 
@@ -489,7 +506,7 @@ python scripts/data_process/merge_motion_json.py \
 
 ## 输出文件格式
 
-### 形体 JSON（`{bvh_stem}_shape.json`）
+### 形体 JSON（BVH：`{bvh_stem}_shape.json`　SMPL-X：`smplx_shape.json`）
 
 ```json
 {

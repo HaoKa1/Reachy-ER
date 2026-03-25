@@ -274,6 +274,8 @@ def main():
     parser.add_argument('--sort', choices=['alpha', 'mtime'], default='alpha',
                         help='Clip ordering: alpha (alphabetical, default) '
                              'or mtime (modification time).')
+    parser.add_argument('--recursive', action='store_true',
+                        help='Recursively search subdirectories for JSON files.')
     args = parser.parse_args()
 
     # ── Collect JSON files ────────────────────────────────────────
@@ -281,7 +283,8 @@ def main():
     if not input_dir.is_dir():
         sys.exit(f"Error: not a directory: {input_dir}")
 
-    json_files = list(input_dir.glob('*.json'))
+    json_files = list(input_dir.rglob('*.json') if args.recursive
+                      else input_dir.glob('*.json'))
     if not json_files:
         sys.exit(f"Error: no JSON files found in {input_dir}")
 

@@ -358,8 +358,9 @@ def main(cfg: DictConfig) -> None:
     #  7. Save JSON
     # ----------------------------------------------------------------- #
     if output_path is None:
-        npz_stem    = Path(npz_file).stem
-        output_path = f"output/{cfg.robot.humanoid_type}/shape/{npz_stem}_shape.json"
+        output_path = os.path.join(
+            orig_cwd, "output", cfg.robot.humanoid_type, "shape", "smplx", "smplx_shape.json"
+        )
 
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
 

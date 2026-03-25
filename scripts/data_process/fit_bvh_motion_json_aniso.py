@@ -612,7 +612,8 @@ def _fit_single(
     if output_base is not None:
         output_path = os.path.join(output_base, f"{data_key}.json")
     else:
-        output_path = f"output/{robot_humanoid_type}/motion/{data_key}.json"
+        output_path = os.path.join("output", robot_humanoid_type, "motion",
+                                   f"{data_key}.json")
 
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
 
@@ -657,7 +658,11 @@ def main(cfg: DictConfig) -> None:
     if bvh_file is None:
         raise ValueError("bvh_file is required.")
 
-    key = Path(bvh_file).stem
+    try:
+        key = str(Path(bvh_file).relative_to(
+            os.path.join(orig_cwd, "data")).with_suffix(""))
+    except ValueError:
+        key = Path(bvh_file).stem
     process_motion([key], {key: bvh_file}, cfg, orig_cwd)
 
 

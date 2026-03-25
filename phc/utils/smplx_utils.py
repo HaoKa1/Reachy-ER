@@ -3,6 +3,7 @@ SMPL-X data loader for the motion_capture_data_process pipeline.
 
 Provides the same frame-dict interface as phc/utils/bvh_utils.py:
     load_smplx_frames()       -> list of per-frame dicts {PHC_name: (pos, quat_wxyz)}
+    load_smplx_arrays()       -> (joints_N22_3, root_orient_N3, actual_fps)  ← fast path
     get_smplx_tpose_positions()  -> (positions_array, phc_name_list) for shape fitting
     get_smplx_human_height()     -> float (metres)
 
@@ -30,37 +31,26 @@ Joint name mapping (SMPL-X -> PHC):
 import numpy as np
 import torch
 import smplx
-from scipy.spatial.transform import Rotation as R
+from scipy.spatial.transform import Rotation as R, Slerp
 from scipy.interpolate import interp1d
 from smplx.joint_names import JOINT_NAMES
 
 # ── Two separate coordinate transforms ──────────────────────────────────────
 #
-# 1. Motion data (load_smplx_frames / _build_frames)
+# 1. Motion data (load_smplx_frames / load_smplx_arrays)
 #    AMASS NPZ files store root_orient and trans in a Z-up world frame.
 #    Running SMPL-X forward kinematics with AMASS data therefore produces
 #    joint positions that are ALREADY in the Z-up robot coordinate system.
 #    No axis permutation is needed — the identity matrix is correct.
 #
-#    Evidence: for AMASS locomotion, the pelvis Z ≈ 0.85 m (standing height,
-#    constant), while X and Y carry the horizontal trajectory.  Applying a
-#    non-trivial rotation here would incorrectly map height→X and horizontal→Z,
-#    causing the robot to appear flat on the ground walking in +Z.
-#
-#    Contrast with BVH (Nokov): BVH is Y-up, so bvh_utils.py applies
-#    R_yuptoz = [[1,0,0],[0,0,-1],[0,1,0]].  AMASS is already Z-up.
-#
 _SMPLX_TO_ROBOT_MAT = np.eye(3, dtype=np.float32)
 _SMPLX_TO_ROBOT_ROT = R.from_matrix(_SMPLX_TO_ROBOT_MAT)
 
 # 2. T-pose data (get_smplx_tpose_positions)
-#    Called with global_orient=0 and transl=0, so the body is in the canonical
-#    SMPL-X model space: Y-up, lateral axis = X, forward axis ≈ Z.
-#    Mapping to robot space (Z-up, lateral=Y, forward=X):
+#    Mapping from canonical SMPL-X model space (Y-up) to robot space (Z-up):
 #      robot X = model Z  (forward)
-#      robot Y = model X  (lateral: SMPL-X left = +X → robot left = +Y)
+#      robot Y = model X  (lateral)
 #      robot Z = model Y  (up)
-#    Matrix: [[0,0,1],[1,0,0],[0,1,0]]
 #
 _SMPLX_TPOSE_TO_ROBOT_MAT = np.array([[0, 0, 1], [1, 0, 0], [0, 1, 0]], dtype=np.float32)
 
@@ -93,25 +83,44 @@ SMPLX_TO_PHC: dict = {
     "right_wrist":    "R_Hand",
 }
 
+# ---------------------------------------------------------------------------
+#  Body model cache  (avoid re-loading model weights for every file)
+# ---------------------------------------------------------------------------
+
+_MODEL_CACHE: dict = {}
+
+
+def _get_body_model(npz_data, model_path: str):
+    """Return a cached SMPL-X model matching the NPZ gender and num_betas."""
+    gender    = str(npz_data["gender"])
+    num_betas = int(npz_data["betas"].shape[-1])
+    key       = (model_path, gender, num_betas)
+    if key not in _MODEL_CACHE:
+        _MODEL_CACHE[key] = smplx.create(
+            model_path, "smplx", gender=gender,
+            use_pca=False, num_betas=num_betas,
+        )
+    return _MODEL_CACHE[key]
+
+
+# ---------------------------------------------------------------------------
+#  Pre-built index lookup: PHC joint name -> index in body-joints array
+# ---------------------------------------------------------------------------
+
+_PHC_TO_BODY_IDX: dict = {
+    SMPLX_TO_PHC[sname]: i
+    for i, sname in enumerate(JOINT_NAMES[:_SMPLX_BODY_NUM])
+    if sname in SMPLX_TO_PHC
+}
+
 
 # ---------------------------------------------------------------------------
 #  Internal helpers
 # ---------------------------------------------------------------------------
 
-def _create_body_model(npz_data, model_path: str):
-    """Instantiate SMPL-X body model matching the NPZ gender and num_betas."""
-    gender    = str(npz_data["gender"])
-    num_betas = int(npz_data["betas"].shape[-1])   # match NPZ (e.g. 10, 16 …)
-    return smplx.create(model_path, "smplx", gender=gender,
-                        use_pca=False, num_betas=num_betas)
-
-
 def _run_forward(npz_data, body_model):
     """Run SMPL-X forward kinematics on all frames in npz_data."""
     num_frames = npz_data["pose_body"].shape[0]
-    # betas is shape-only (1 set per sequence); expand to (N, num_betas) so
-    # torch.cat([betas, expression], dim=-1) works when batch size = N.
-    # Also pass expression explicitly to avoid smplx version-dependent broadcast bugs.
     betas      = (torch.tensor(npz_data["betas"]).float()
                   .view(1, -1).expand(num_frames, -1).contiguous())
     expression = torch.zeros(num_frames, body_model.num_expression_coeffs).float()
@@ -130,94 +139,91 @@ def _run_forward(npz_data, body_model):
     )
 
 
-def _slerp(rot1: R, rot2: R, t: float) -> R:
-    """Spherical linear interpolation between two Rotation objects."""
-    q1 = rot1.as_quat()
-    q2 = rot2.as_quat()
-    q1 /= np.linalg.norm(q1)
-    q2 /= np.linalg.norm(q2)
-    dot = float(np.dot(q1, q2))
-    if dot < 0.0:
-        q2 = -q2
-        dot = -dot
-    if dot > 0.9995:
-        return R.from_quat(q1 + t * (q2 - q1))
-    theta_0 = np.arccos(dot)
-    theta = theta_0 * t
-    s0 = np.cos(theta) - dot * np.sin(theta) / np.sin(theta_0)
-    s1 = np.sin(theta) / np.sin(theta_0)
-    return R.from_quat(s0 * q1 + s1 * q2)
-
-
 def _resample(npz_data, smplx_output, tgt_fps: int):
     """
-    Resample SMPL-X output to tgt_fps using SLERP for rotations and
-    linear interpolation for positions.
+    Resample SMPL-X output to tgt_fps.
+
+    Uses vectorized Slerp (scipy) for rotations instead of per-frame Python
+    loops, and a single vectorized interp1d call for joint positions.
 
     Returns:
-        global_orient : (N', 3)  rotvec
-        full_body_pose: (N', J, 3) rotvec
-        joints        : (N', J, 3) world positions
+        global_orient : (N', 3)      rotvec
+        full_body_pose: (N', J, 3)   rotvec
+        joints        : (N', J, 3)   world positions
         actual_fps    : float
     """
-    src_fps = float(npz_data["mocap_frame_rate"].item())
+    src_fps    = float(npz_data["mocap_frame_rate"].item())
     num_frames = npz_data["pose_body"].shape[0]
 
-    go = smplx_output.global_orient.squeeze().detach().numpy()       # (N, 3)
-    fp = smplx_output.full_pose.reshape(num_frames, -1, 3).detach().numpy()  # (N, J, 3)
-    jt = smplx_output.joints.detach().numpy().squeeze()              # (N, J, 3)
+    go = smplx_output.global_orient.squeeze().detach().numpy()              # (N, 3)
+    fp = smplx_output.full_pose.reshape(num_frames, -1, 3).detach().numpy() # (N, J, 3)
+    jt = smplx_output.joints.detach().numpy().squeeze()                     # (N, J_all, 3)
 
     if tgt_fps >= src_fps:
         return go, fp, jt, src_fps
 
-    new_n = int(num_frames * tgt_fps / src_fps)
-    t_orig = np.arange(num_frames)
+    new_n  = max(2, int(num_frames * tgt_fps / src_fps))
+    t_orig = np.arange(num_frames, dtype=np.float64)
     t_new  = np.linspace(0, num_frames - 1, new_n)
 
-    # -- global orientation: SLERP
-    go_out = np.zeros((new_n, 3))
-    for k, t in enumerate(t_new):
-        i1 = int(np.floor(t))
-        i2 = min(i1 + 1, num_frames - 1)
-        go_out[k] = _slerp(R.from_rotvec(go[i1]), R.from_rotvec(go[i2]),
-                            t - i1).as_rotvec()
+    # Global orientation: one vectorized Slerp over all N frames
+    go_out = Slerp(t_orig, R.from_rotvec(go))(t_new).as_rotvec()
 
-    # -- full body pose: SLERP per joint
-    num_j = fp.shape[1]
+    # Full body pose: one Slerp per joint (vectorized over frames each time)
+    num_j  = fp.shape[1]
     fp_out = np.zeros((new_n, num_j, 3))
     for ji in range(num_j):
-        for k, t in enumerate(t_new):
-            i1 = int(np.floor(t))
-            i2 = min(i1 + 1, num_frames - 1)
-            fp_out[k, ji] = _slerp(
-                R.from_rotvec(fp[i1, ji]),
-                R.from_rotvec(fp[i2, ji]),
-                t - i1,
-            ).as_rotvec()
+        fp_out[:, ji] = Slerp(t_orig, R.from_rotvec(fp[:, ji]))(t_new).as_rotvec()
 
-    # -- joint positions: linear interpolation
-    num_jt = jt.shape[1]
-    jt_out = np.zeros((new_n, num_jt, 3))
-    for ji in range(num_jt):
-        for ax in range(3):
-            jt_out[:, ji, ax] = interp1d(t_orig, jt[:, ji, ax])(t_new)
+    # Joint positions: single vectorized interp1d call
+    n_jt    = jt.shape[1]
+    jt_flat = jt.reshape(num_frames, n_jt * 3)
+    jt_out  = interp1d(t_orig, jt_flat, axis=0)(t_new).reshape(new_n, n_jt, 3)
 
     actual_fps = new_n / num_frames * src_fps
     return go_out, fp_out, jt_out, actual_fps
 
 
+def _resample_fast(npz_data, smplx_output, tgt_fps: int):
+    """
+    Resample root orientation and joint positions only (no full_body_pose).
+    Used by load_smplx_arrays to avoid the per-joint Slerp loop.
+
+    Returns:
+        root_orient : (N', 3)      float32 rotvec
+        joints      : (N', 22, 3)  float32 body joint world positions
+        actual_fps  : float
+    """
+    src_fps    = float(npz_data["mocap_frame_rate"].item())
+    num_frames = npz_data["pose_body"].shape[0]
+
+    go = smplx_output.global_orient.squeeze().detach().numpy()   # (N, 3)
+    jt = smplx_output.joints.detach().numpy().squeeze()           # (N, J_all, 3)
+    jt = jt[:, :_SMPLX_BODY_NUM, :].astype(np.float32)
+
+    if tgt_fps >= src_fps:
+        return go.astype(np.float32), jt, src_fps
+
+    new_n  = max(2, int(num_frames * tgt_fps / src_fps))
+    t_orig = np.arange(num_frames, dtype=np.float64)
+    t_new  = np.linspace(0, num_frames - 1, new_n)
+
+    # Root orientation: one Slerp call over all frames
+    go_out = Slerp(t_orig, R.from_rotvec(go))(t_new).as_rotvec().astype(np.float32)
+
+    # Joint positions: single vectorized interp1d  (N, 22*3) -> (N', 22, 3)
+    jt_flat = jt.reshape(num_frames, _SMPLX_BODY_NUM * 3)
+    jt_out  = (interp1d(t_orig, jt_flat, axis=0)(t_new)
+               .reshape(new_n, _SMPLX_BODY_NUM, 3).astype(np.float32))
+
+    actual_fps = new_n / num_frames * src_fps
+    return go_out, jt_out, actual_fps
+
+
 def _build_frames(global_orient, full_body_pose, joints, smplx_names, parents):
     """
     Construct per-frame list of {PHC_name: (pos, quat_wxyz)} dicts.
-
-    Args:
-        global_orient  : (N, 3)    rotvec — root orientation per frame
-        full_body_pose : (N, J, 3) rotvec — local pose per joint per frame
-        joints         : (N, J, 3) world positions
-        smplx_names    : list[str] length J — SMPL-X joint names
-        parents        : array-like, parent index per joint (-1 for root)
-    Returns:
-        list of N dicts  {PHC_name: (np.ndarray(3,), np.ndarray(4,))}
+    (Used only by load_smplx_frames for backward compatibility.)
     """
     frames = []
     for f in range(len(global_orient)):
@@ -242,6 +248,29 @@ def _build_frames(global_orient, full_body_pose, joints, smplx_names, parents):
 #  Public API
 # ---------------------------------------------------------------------------
 
+def load_smplx_arrays(npz_path: str, smplx_model_path: str,
+                      tgt_fps: int = 50):
+    """
+    Fast path: load NPZ, run FK, resample and return raw numpy arrays.
+    Skips the frame-dict construction used by load_smplx_frames.
+
+    Args:
+        npz_path         : path to .npz motion file
+        smplx_model_path : directory containing SMPL-X body model files
+        tgt_fps          : target frame rate
+
+    Returns:
+        joints      : (N, 22, 3)  float32  body joint world positions (AMASS Z-up)
+        root_orient : (N, 3)      float32  root global orientation as rotation vector
+        actual_fps  : float
+    """
+    npz_data   = np.load(npz_path, allow_pickle=True)
+    body_model = _get_body_model(npz_data, smplx_model_path)
+    output     = _run_forward(npz_data, body_model)
+    root_orient, joints, actual_fps = _resample_fast(npz_data, output, tgt_fps)
+    return joints, root_orient, actual_fps
+
+
 def load_smplx_frames(npz_path: str, smplx_model_path: str,
                       tgt_fps: int = 50):
     """
@@ -256,19 +285,16 @@ def load_smplx_frames(npz_path: str, smplx_model_path: str,
 
     Returns:
         frames    : list of N dicts  {PHC_joint_name: (pos_3d, quat_wxyz)}
-                    pos_3d    — np.ndarray (3,), world coords, metres
-                    quat_wxyz — np.ndarray (4,), scalar-first quaternion
-        actual_fps: float — frame rate after resampling
+        actual_fps: float
     """
     npz_data   = np.load(npz_path, allow_pickle=True)
-    body_model = _create_body_model(npz_data, smplx_model_path)
+    body_model = _get_body_model(npz_data, smplx_model_path)
     output     = _run_forward(npz_data, body_model)
 
     smplx_names = list(JOINT_NAMES[:_SMPLX_BODY_NUM])
     parents     = body_model.parents[:_SMPLX_BODY_NUM]
 
     go, fp, jt, actual_fps = _resample(npz_data, output, tgt_fps)
-    # clip to body joints only
     fp = fp[:, :_SMPLX_BODY_NUM, :]
     jt = jt[:, :_SMPLX_BODY_NUM, :]
 
@@ -289,24 +315,16 @@ def get_smplx_tpose_positions(npz_path: str, smplx_model_path: str,
         npz_path         : path to .npz motion file
         smplx_model_path : directory containing SMPL-X body model files
         pose_modifier    : optional dict {PHC_joint_name: axis_angle_3}
-                           e.g. {"L_Shoulder": [0, 0, -np.pi/2]}
-                           Applied to body_pose before FK so the T-pose
-                           matches the robot's zero pose (same role as
-                           pose_modifier in the BVH pipeline).
-                           Root (Pelvis) is ignored — use _SMPLX_TO_ROBOT_MAT
-                           for global orientation instead.
 
     Returns:
         positions : np.ndarray (K, 3) — T-pose joint positions in metres (robot frame)
         phc_names : list[str] length K — PHC joint names (same order)
     """
     npz_data   = np.load(npz_path, allow_pickle=True)
-    body_model = _create_body_model(npz_data, smplx_model_path)
+    body_model = _get_body_model(npz_data, smplx_model_path)
     betas      = torch.tensor(npz_data["betas"]).float().view(1, -1)
     num_j      = _SMPLX_BODY_NUM
 
-    # Build body_pose, applying optional per-joint local rotations
-    # to align the SMPL-X T-pose with the robot's zero pose.
     body_pose = torch.zeros(1, 63).float()
     if pose_modifier:
         _PHC_TO_SMPLX = {v: k for k, v in SMPLX_TO_PHC.items()}
@@ -318,8 +336,8 @@ def get_smplx_tpose_positions(npz_path: str, smplx_model_path: str,
                 continue
             jidx = _SMPLX_NAMES.index(smplx_name)
             if jidx == 0:
-                continue  # root (Pelvis) — handled by _SMPLX_TO_ROBOT_MAT
-            bp_idx = jidx - 1   # body_pose excludes root
+                continue
+            bp_idx = jidx - 1
             aa = np.array(aa_val, dtype=np.float32)
             body_pose[0, bp_idx * 3 : bp_idx * 3 + 3] = torch.tensor(aa)
 
@@ -336,8 +354,8 @@ def get_smplx_tpose_positions(npz_path: str, smplx_model_path: str,
         return_full_pose=True,
     )
 
-    positions  = tpose_out.joints.detach().numpy().squeeze()[:num_j]   # (K, 3)
-    positions  = positions @ _SMPLX_TPOSE_TO_ROBOT_MAT.T              # canonical Y-up -> robot Z-up
+    positions  = tpose_out.joints.detach().numpy().squeeze()[:num_j]
+    positions  = positions @ _SMPLX_TPOSE_TO_ROBOT_MAT.T
     smplx_names = list(JOINT_NAMES[:num_j])
     phc_names   = [SMPLX_TO_PHC[n] for n in smplx_names]
     return positions, phc_names

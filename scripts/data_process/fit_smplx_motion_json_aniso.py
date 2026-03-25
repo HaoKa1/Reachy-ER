@@ -5,16 +5,13 @@ Analogous to fit_bvh_motion_json_aniso.py, but reads SMPL-X NPZ files instead
 of BVH files.  The Adam optimisation loop, loss function, and output JSON schema
 are identical to the BVH version.
 
-Requires a per-NPZ shape JSON produced by fit_smplx_shape_json_aniso.py:
-    output/{robot_type}/shape/{npz_stem}_shape.json
+Requires the shared shape JSON produced by fit_smplx_shape_json_aniso.py:
+    output/{robot_type}/shape/smplx/smplx_shape.json
 
-Reference joint positions are computed each frame via _chain_scale_aniso_batch:
-    scaled_root  = smplx_pos * root_scale
-    scaled_child = parent_scaled + bone_vec * local_scale_3d[i] + offset[i]
-
-Robot DOF angles, root rotation, and root position offset are then optimised
-(Adam, fitting_iterations steps) to minimise L1 distance between FK joints
-and the scaled SMPL-X reference, plus a velocity smoothness penalty.
+Batch mode (batch_size > 1, default 4):
+    Multiple NPZ files are stacked along the batch dimension so a single FK +
+    backward pass covers B files simultaneously.  Sequences are zero-padded to
+    the longest in the batch; padded frames are excluded from the loss via a mask.
 
 Usage (single file):
     python scripts/data_process/fit_smplx_motion_json_aniso.py \\
@@ -28,6 +25,7 @@ Optional overrides:
     motion_fps=50
     motion_lr=0.02
     vel_weight=0.005
+    batch_size=4          # files per GPU batch (1 = legacy single-file mode)
 """
 
 import os
@@ -45,7 +43,7 @@ from tqdm import tqdm
 sys.path.append(os.getcwd())
 
 from phc.utils.torch_humanoid_batch import Humanoid_Batch
-from phc.utils.smplx_utils import load_smplx_frames
+from phc.utils.smplx_utils import load_smplx_arrays, _PHC_TO_BODY_IDX
 import phc.utils.rotation_conversions as tRot
 
 import hydra
@@ -114,7 +112,7 @@ def _chain_scale_aniso_batch(ref_joints, root_scale, local_scale_3d, offset,
 
 
 # ---------------------------------------------------------------------------
-#  Utility functions  (identical to BVH version)
+#  Utility functions
 # ---------------------------------------------------------------------------
 
 def calc_heading_quat(q_xyzw):
@@ -176,11 +174,6 @@ def compute_local_body_pos(global_body_pos, root_rot_aa):
 
 def compute_contact_mask(frames, left_foot="L_Toe", right_foot="R_Toe",
                          vel_threshold=0.002, height_threshold=0.1):
-    """
-    Estimate foot contact from position velocity and height.
-    Uses L_Toe / R_Toe (SMPL-X left_foot / right_foot), the lowest body
-    joint available in the SMPL-X skeleton.
-    """
     N = len(frames)
     contact = np.zeros((N, 2), dtype=np.float32)
     if left_foot not in frames[0] or right_foot not in frames[0]:
@@ -196,6 +189,123 @@ def compute_contact_mask(frames, left_foot="L_Toe", right_foot="R_Toe",
 
 
 # ---------------------------------------------------------------------------
+#  Shared helpers for data loading
+# ---------------------------------------------------------------------------
+
+def _load_shape_params(shape_dir, robot_joint_pick):
+    """Load smplx_shape.json → (root_scale_float, local_scale_3d cpu, joint_offset cpu)."""
+    # New path: shape_dir/smplx/smplx_shape.json
+    # Legacy fallback: shape_dir/smplx_shape.json
+    shape_json_path = os.path.join(shape_dir, "smplx", "smplx_shape.json")
+    if not os.path.exists(shape_json_path):
+        legacy = os.path.join(shape_dir, "smplx_shape.json")
+        if os.path.exists(legacy):
+            shape_json_path = legacy
+        else:
+            raise FileNotFoundError(
+                f"Shape JSON not found: {shape_json_path}\n"
+                "Run fit_smplx_shape_json_aniso.py first."
+            )
+    with open(shape_json_path) as f:
+        shape_data = json.load(f)
+
+    K = len(robot_joint_pick)
+    local_scale_3d = torch.ones(K, 3)
+    joint_offset   = torch.zeros(K, 3)
+    local_scale_raw = shape_data.get("local_scale", {})
+    offset_raw      = shape_data.get("joint_offset", {})
+    for i, rj in enumerate(robot_joint_pick):
+        if rj in local_scale_raw:
+            local_scale_3d[i] = torch.tensor(local_scale_raw[rj], dtype=torch.float32)
+        if rj in offset_raw:
+            joint_offset[i]   = torch.tensor(offset_raw[rj],      dtype=torch.float32)
+    return shape_data.get("root_scale", 1.0), local_scale_3d, joint_offset
+
+
+def _load_and_preprocess_npz(npz_file, smplx_model_path, smpl_joint_pick,
+                               parent_idx, topo_order,
+                               root_scale, local_scale_3d, joint_offset,
+                               motion_fps):
+    """
+    Load one NPZ, apply chain scale + ground alignment, extract root orientation.
+
+    Uses load_smplx_arrays (fast path) to avoid frame-dict overhead:
+      - body model is cached across calls (no repeated disk I/O)
+      - resampling uses vectorized Slerp instead of per-frame Python loops
+      - joint positions are indexed directly from the FK output array
+
+    Returns:
+        joints      : (N, K, 3) CPU tensor  (scaled, ground-aligned)
+        gt_root_rot : (N, 3)    CPU tensor  (axis-angle heading)
+        contact_mask: (N, 2)    ndarray
+        source_fps  : float
+    """
+    joints_body, root_orient_rv, source_fps = load_smplx_arrays(
+        npz_file, smplx_model_path, tgt_fps=motion_fps
+    )
+    # joints_body : (N, 22, 3) numpy float32, AMASS Z-up world frame
+    # root_orient_rv: (N, 3) rotation vector
+
+    N = joints_body.shape[0]
+    if N < 10:
+        raise ValueError(f"Too few frames ({N}). Need at least 10.")
+
+    # Pre-filter: skip clips where too many frames are airborne.
+    # A frame is "airborne" if the lowest body joint is still above 0.5 m.
+    # Clips with more than 20 % such frames are likely non-locomotion (jumps,
+    # acrobatics, hand-stand, …) and are skipped.
+    min_z_per_frame  = joints_body[:, :, 2].min(axis=1)          # (N,)
+    airborne_ratio   = float((min_z_per_frame > 0.5).mean())
+    if airborne_ratio > 0.2:
+        raise ValueError(
+            f"Clip filtered: {airborne_ratio * 100:.1f}% of frames have "
+            "min joint height > 0.5 m (>20% threshold). Skipping."
+        )
+
+    # Contact mask from raw body joint positions
+    vel_threshold    = 0.002
+    height_threshold = 0.1
+    contact_mask = np.zeros((N, 2), dtype=np.float32)
+    for col, phc_name in enumerate(["L_Toe", "R_Toe"]):
+        idx = _PHC_TO_BODY_IDX.get(phc_name)
+        if idx is None:
+            continue
+        pos = joints_body[:, idx, :]                         # (N, 3)
+        vel = np.sum((pos[1:] - pos[:-1]) ** 2, axis=-1)
+        c   = np.zeros(N, dtype=np.float32)
+        c[1:] = ((vel < vel_threshold) & (pos[1:, 2] < height_threshold)).astype(np.float32)
+        c[0]  = c[1]
+        contact_mask[:, col] = c
+
+    # Extract only the joints needed by this robot
+    pick_body_idx = [_PHC_TO_BODY_IDX[n] for n in smpl_joint_pick]
+    joints = torch.from_numpy(joints_body[:, pick_body_idx, :])  # (N, K, 3)
+
+    root_scale_t = torch.tensor([root_scale], dtype=torch.float32)
+    with torch.no_grad():
+        joints = _chain_scale_aniso_batch(
+            joints, root_scale_t, local_scale_3d, joint_offset,
+            parent_idx, topo_order,
+        )
+
+    # Ground alignment
+    toe_candidates = ["L_Toe", "R_Toe", "L_Ankle", "R_Ankle"]
+    toe_indices = [smpl_joint_pick.index(j) for j in toe_candidates if j in smpl_joint_pick]
+    z_min = (joints[:, toe_indices, 2].min().item() if toe_indices
+             else joints[:, :, 2].min().item())
+    joints[..., 2] -= z_min
+
+    # Root heading from root_orient rotvec (no frame dict needed)
+    root_quats_xyzw   = sRot.from_rotvec(root_orient_rv).as_quat()   # (N, 4) xyzw
+    heading_quat_xyzw = calc_heading_quat(torch.from_numpy(root_quats_xyzw).float())
+    gt_root_rot       = torch.from_numpy(
+        sRot.from_quat(heading_quat_xyzw).as_rotvec()
+    ).float()
+
+    return joints, gt_root_rot, contact_mask, source_fps
+
+
+# ---------------------------------------------------------------------------
 #  Core fitting
 # ---------------------------------------------------------------------------
 
@@ -204,8 +314,8 @@ def process_motion(key_names, key_name_to_npzs, cfg, orig_cwd):
     if device.type == "cpu":
         torch.set_num_threads(min(8, os.cpu_count() or 1))
 
-    humanoid_fk              = Humanoid_Batch(cfg.robot, device)
-    num_augment_joint        = len(cfg.robot.extend_config)
+    humanoid_fk               = Humanoid_Batch(cfg.robot, device)
+    num_augment_joint         = len(cfg.robot.extend_config)
     robot_joint_names_augment = humanoid_fk.body_names_augment
     robot_joint_pick          = [pair[0] for pair in cfg.robot.joint_matches]
     smpl_joint_pick           = [pair[1] for pair in cfg.robot.joint_matches]
@@ -223,41 +333,305 @@ def process_motion(key_names, key_name_to_npzs, cfg, orig_cwd):
     vel_weight         = cfg.get("vel_weight", 0.005)
     motion_fps         = cfg.get("motion_fps", 50)
     motion_lr          = cfg.get("motion_lr", 0.02)
+    batch_size         = int(cfg.get("batch_size", 32))
 
     smplx_model_path = cfg.get("smplx_model_path",
                                 "phc/data/assets/body_models/smplx")
     if not os.path.isabs(smplx_model_path):
         smplx_model_path = os.path.join(orig_cwd, smplx_model_path)
 
-    pbar = tqdm(key_names, desc="fitting", position=0)
-    for data_key in pbar:
-        npz_file = key_name_to_npzs[data_key]
-        pbar.set_description(data_key)
+    common_kwargs = dict(
+        smplx_model_path      = smplx_model_path,
+        humanoid_fk           = humanoid_fk,
+        num_augment_joint     = num_augment_joint,
+        robot_joint_pick      = robot_joint_pick,
+        smpl_joint_pick       = smpl_joint_pick,
+        robot_joint_pick_idx  = robot_joint_pick_idx,
+        shape_dir             = shape_dir,
+        parent_idx            = parent_idx,
+        topo_order            = topo_order,
+        fitting_iterations    = fitting_iterations,
+        device                = device,
+        robot_humanoid_type   = robot_type,
+        output_base           = output_base,
+        vel_weight            = vel_weight,
+        motion_fps            = motion_fps,
+        motion_lr             = motion_lr,
+    )
+
+    if batch_size <= 1:
+        # ── Legacy single-file mode ──────────────────────────────────────
+        pbar = tqdm(key_names, desc="fitting", position=0)
+        for data_key in pbar:
+            pbar.set_description(data_key)
+            try:
+                _fit_single(data_key=data_key,
+                            npz_file=key_name_to_npzs[data_key],
+                            **common_kwargs)
+            except Exception as e:
+                print(f"Error '{data_key}': {e}")
+                import traceback; traceback.print_exc()
+    else:
+        # ── Batched mode ─────────────────────────────────────────────────
+        batches = [key_names[i:i + batch_size]
+                   for i in range(0, len(key_names), batch_size)]
+        pbar = tqdm(batches, desc="batch fitting", position=0)
+        for batch_keys in pbar:
+            pbar.set_description(f"batch [{batch_keys[0]} … +{len(batch_keys)-1}]")
+            batch_npzs = [key_name_to_npzs[k] for k in batch_keys]
+            try:
+                _fit_batch(data_keys=batch_keys,
+                           npz_files=batch_npzs,
+                           **common_kwargs)
+            except Exception as e:
+                print(f"Batch failed ({e}), falling back to single-file mode")
+                import traceback; traceback.print_exc()
+                for key, npz in zip(batch_keys, batch_npzs):
+                    try:
+                        _fit_single(data_key=key, npz_file=npz, **common_kwargs)
+                    except Exception as e2:
+                        print(f"  Error '{key}': {e2}")
+                        traceback.print_exc()
+
+
+# ---------------------------------------------------------------------------
+#  Batched fitting  (B files per optimisation loop)
+# ---------------------------------------------------------------------------
+
+def _fit_batch(
+    data_keys, npz_files, smplx_model_path,
+    humanoid_fk, num_augment_joint,
+    robot_joint_pick, smpl_joint_pick, robot_joint_pick_idx,
+    shape_dir,
+    parent_idx, topo_order,
+    fitting_iterations, device,
+    robot_humanoid_type, output_base,
+    vel_weight=0.005, motion_fps=50, motion_lr=0.02,
+):
+    # ----------------------------------------------------------------- #
+    #  Load shared shape params
+    # ----------------------------------------------------------------- #
+    root_scale_val, local_scale_3d, joint_offset = _load_shape_params(
+        shape_dir, robot_joint_pick
+    )
+
+    # ----------------------------------------------------------------- #
+    #  Load & preprocess each NPZ
+    # ----------------------------------------------------------------- #
+    all_joints_cpu   = []   # list of (N_i, K, 3) CPU tensors
+    all_root_rot_cpu = []   # list of (N_i, 3) CPU tensors
+    all_contact      = []   # list of (N_i, 2) ndarrays
+    all_N            = []
+    valid_keys       = []
+    valid_npzs       = []
+
+    for data_key, npz_file in zip(data_keys, npz_files):
+        print(f"  Loading SMPL-X: {npz_file}")
         try:
-            _fit_single(
-                data_key=data_key,
-                npz_file=npz_file,
-                smplx_model_path=smplx_model_path,
-                humanoid_fk=humanoid_fk,
-                num_augment_joint=num_augment_joint,
-                robot_joint_pick=robot_joint_pick,
-                smpl_joint_pick=smpl_joint_pick,
-                robot_joint_pick_idx=robot_joint_pick_idx,
-                shape_dir=shape_dir,
-                parent_idx=parent_idx,
-                topo_order=topo_order,
-                fitting_iterations=fitting_iterations,
-                device=device,
-                robot_humanoid_type=robot_type,
-                output_base=output_base,
-                vel_weight=vel_weight,
-                motion_fps=motion_fps,
-                motion_lr=motion_lr,
+            joints, gt_root_rot, contact_mask, _ = _load_and_preprocess_npz(
+                npz_file, smplx_model_path, smpl_joint_pick,
+                parent_idx, topo_order,
+                root_scale_val, local_scale_3d, joint_offset,
+                motion_fps,
             )
         except Exception as e:
-            print(f"Error '{data_key}': {e}")
-            import traceback; traceback.print_exc()
+            print(f"  Skipping '{data_key}': {e}")
+            continue
+        all_joints_cpu.append(joints)
+        all_root_rot_cpu.append(gt_root_rot)
+        all_contact.append(contact_mask)
+        all_N.append(joints.shape[0])
+        valid_keys.append(data_key)
+        valid_npzs.append(npz_file)
 
+    B = len(valid_keys)
+    if B == 0:
+        return
+    if B == 1:
+        # Don't waste batch overhead for a single file
+        _fit_single(
+            data_key=valid_keys[0], npz_file=valid_npzs[0],
+            smplx_model_path=smplx_model_path,
+            humanoid_fk=humanoid_fk, num_augment_joint=num_augment_joint,
+            robot_joint_pick=robot_joint_pick, smpl_joint_pick=smpl_joint_pick,
+            robot_joint_pick_idx=robot_joint_pick_idx,
+            shape_dir=shape_dir, parent_idx=parent_idx, topo_order=topo_order,
+            fitting_iterations=fitting_iterations, device=device,
+            robot_humanoid_type=robot_humanoid_type, output_base=output_base,
+            vel_weight=vel_weight, motion_fps=motion_fps, motion_lr=motion_lr,
+        )
+        return
+
+    max_N = max(all_N)
+    K     = all_joints_cpu[0].shape[1]
+
+    # ----------------------------------------------------------------- #
+    #  Pad and stack onto GPU
+    # ----------------------------------------------------------------- #
+    joints_pad     = torch.zeros(B, max_N, K, 3,   device=device)
+    root_trans_pad = torch.zeros(B, max_N, 3,       device=device)
+    root_rot_init  = torch.zeros(B, max_N, 3)
+    mask           = torch.zeros(B, max_N,           device=device)   # 1 = valid frame
+
+    for b in range(B):
+        n = all_N[b]
+        joints_pad[b, :n]     = all_joints_cpu[b].to(device)
+        root_trans_pad[b, :n] = all_joints_cpu[b][:, 0, :].to(device)
+        root_rot_init[b, :n]  = all_root_rot_cpu[b]
+        mask[b, :n]           = 1.0
+
+    # ----------------------------------------------------------------- #
+    #  Optimisation variables
+    # ----------------------------------------------------------------- #
+    num_dof = humanoid_fk.num_dof
+
+    dof_pos_new     = Variable(
+        torch.zeros(B, max_N, num_dof, 1, device=device), requires_grad=True
+    )
+    root_rot_new    = Variable(root_rot_init.clone().to(device), requires_grad=True)
+    root_pos_offset = Variable(torch.zeros(B, 1, 3, device=device), requires_grad=True)
+    optimizer       = torch.optim.Adam(
+        [dof_pos_new, root_rot_new, root_pos_offset], lr=motion_lr
+    )
+
+    kernel_size, sigma = 5, 0.75
+    dt   = 1.0 / float(motion_fps)
+    loss = torch.tensor(0.0)
+
+    iter_bar = tqdm(range(fitting_iterations),
+                    desc=f"  fitting batch×{B}", leave=False)
+    for _ in iter_bar:
+        pose_aa = torch.cat([
+            root_rot_new.unsqueeze(2),                               # (B, max_N, 1, 3)
+            humanoid_fk.dof_axis * dof_pos_new,                     # (B, max_N, D, 3)
+            torch.zeros(B, max_N, num_augment_joint, 3, device=device),
+        ], dim=2)                                                    # (B, max_N, num_bodies, 3)
+
+        fk_return = humanoid_fk.fk_batch(
+            pose_aa, root_trans_pad + root_pos_offset
+        )
+        fk_joints = (fk_return.global_translation_extend[:, :, robot_joint_pick_idx]
+                     if num_augment_joint > 0
+                     else fk_return.global_translation[:, :, robot_joint_pick_idx])
+        # (B, max_N, K, 3)
+
+        diff     = fk_joints - joints_pad                           # (B, max_N, K, 3)
+        diff_l1  = diff.norm(dim=-1)                                # (B, max_N, K)
+        # Masked mean — exclude padded frames
+        valid_n  = mask.sum() * K + 1e-8
+        pos_loss = (diff_l1 * mask.unsqueeze(-1)).sum() / valid_n
+
+        dof_vel  = (dof_pos_new[:, 1:] - dof_pos_new[:, :-1]) / dt
+        loss     = (pos_loss
+                    + 0.01  * torch.mean(torch.square(dof_pos_new))
+                    + vel_weight * torch.mean(dof_vel ** 2))
+        iter_bar.set_postfix(loss=f"{loss.item()*1000:.2f}mm")
+
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
+
+        dof_pos_new.data.clamp_(
+            humanoid_fk.joints_range[:, 0, None],
+            humanoid_fk.joints_range[:, 1, None],
+        )
+
+        # Batched gaussian filter: treat (B × num_dof) as channel dim
+        x = dof_pos_new.data.squeeze(-1).permute(0, 2, 1)          # (B, D, max_N)
+        x = gaussian_filter_1d_batch(x, kernel_size, sigma)         # (B, D, max_N)
+        x = x.permute(0, 2, 1)                                      # (B, max_N, D)
+        # Zero out padded frames to avoid boundary contamination
+        for b in range(B):
+            x[b, all_N[b]:] = 0.0
+        dof_pos_new.data = x.unsqueeze(-1)
+
+    # ----------------------------------------------------------------- #
+    #  Final clamp + per-file post-processing and save
+    # ----------------------------------------------------------------- #
+    dof_pos_new.data.clamp_(
+        humanoid_fk.joints_range[:, 0, None],
+        humanoid_fk.joints_range[:, 1, None],
+    )
+
+    with torch.no_grad():
+        pose_aa_all = torch.cat([
+            root_rot_new.unsqueeze(2),
+            humanoid_fk.dof_axis * dof_pos_new,
+            torch.zeros(B, max_N, num_augment_joint, 3, device=device),
+        ], dim=2)
+
+    for b, data_key in enumerate(valid_keys):
+        n = all_N[b]
+
+        pose_aa_b       = pose_aa_all[b:b+1, :n].detach()           # (1, n, num_bodies, 3)
+        root_trans_b    = (root_trans_pad[b, :n]
+                           + root_pos_offset[b]).detach()            # (n, 3)
+
+        # Height correction
+        try:
+            combined_mesh = humanoid_fk.mesh_fk(
+                pose_aa_b[:, :1].cpu(), root_trans_b[None, :1].cpu()
+            )
+            height_diff = np.asarray(combined_mesh.vertices)[..., 2].min()
+        except Exception:
+            fk_tmp = humanoid_fk.fk_batch(pose_aa_b, root_trans_b[None,])
+            height_diff = fk_tmp.global_translation[..., 2].min().item()
+        root_trans_b = root_trans_b.clone()
+        root_trans_b[..., 2] -= height_diff
+
+        with torch.no_grad():
+            fk_final = humanoid_fk.fk_batch(pose_aa_b, root_trans_b[None,])
+        global_body_pos_final = (fk_final.global_translation_extend[0]
+                                  if num_augment_joint > 0
+                                  else fk_final.global_translation[0])
+        local_body_pos = compute_local_body_pos(
+            global_body_pos_final, root_rot_new[b, :n].detach()
+        )
+
+        joints_aligned         = all_joints_cpu[b].clone()
+        joints_aligned        += root_pos_offset[b].detach().cpu()
+        joints_aligned[..., 2] -= height_diff
+
+        # Save JSON
+        if output_base is not None:
+            output_path = os.path.join(output_base, f"{data_key}.json")
+        else:
+            output_path = os.path.join("output", robot_humanoid_type, "motion",
+                                       "smplx", f"{data_key}.json")
+        os.makedirs(os.path.dirname(output_path), exist_ok=True)
+
+        result = {
+            "fps":               motion_fps,
+            "robot_type":        robot_humanoid_type,
+            "num_frames":        n,
+            "dof_names":         humanoid_fk.dof_names,
+            "smplx_joint_names": smpl_joint_pick,
+            "root_trans_offset": root_trans_b.cpu().numpy().tolist(),
+            "dof":               dof_pos_new[b, :n].squeeze(-1).detach().cpu().numpy().tolist(),
+            "root_rot":          sRot.from_rotvec(
+                                     root_rot_new[b, :n].detach().cpu().numpy()
+                                 ).as_quat().tolist(),
+            "ref_joints":        joints_aligned.numpy().tolist(),
+            "local_body_pos":    local_body_pos.detach().cpu().numpy().tolist(),
+            "contact_mask":      all_contact[b].tolist(),
+        }
+
+        with open(output_path, "w") as f:
+            json.dump(result, f, indent=2, ensure_ascii=False)
+
+        # Per-file loss: compare FK joints against height-corrected reference
+        with torch.no_grad():
+            fk_joints_b = (fk_final.global_translation_extend[0, :, robot_joint_pick_idx]
+                           if num_augment_joint > 0
+                           else fk_final.global_translation[0, :, robot_joint_pick_idx])
+            per_file_loss = (fk_joints_b.cpu() - joints_aligned).norm(dim=-1).mean().item()
+        print(f"Saved {data_key} -> {output_path} "
+              f"(frames={n}, loss={per_file_loss*1000:.3f}mm)")
+
+
+# ---------------------------------------------------------------------------
+#  Single-file fitting  (used by fit_smplx_run.py, and batch fallback)
+# ---------------------------------------------------------------------------
 
 def _fit_single(
     data_key, npz_file, smplx_model_path,
@@ -270,85 +644,29 @@ def _fit_single(
     vel_weight=0.005, motion_fps=50, motion_lr=0.02,
 ):
     # ----------------------------------------------------------------- #
-    #  Load per-NPZ shape JSON
+    #  Load shared shape params
     # ----------------------------------------------------------------- #
-    shape_json_path = os.path.join(shape_dir, f"{data_key}_shape.json")
-    if not os.path.exists(shape_json_path):
-        raise FileNotFoundError(
-            f"Shape JSON not found: {shape_json_path}\n"
-            f"Run fit_smplx_shape_json_aniso.py for '{data_key}' first."
-        )
-
-    with open(shape_json_path) as f:
-        shape_data = json.load(f)
-
-    root_scale_val  = shape_data.get("root_scale", 1.0)
-    local_scale_raw = shape_data.get("local_scale", {})
-    offset_raw      = shape_data.get("joint_offset", {})
-
-    K = len(robot_joint_pick)
-    local_scale_3d = torch.ones(K, 3)
-    joint_offset   = torch.zeros(K, 3)
-    for i, rj in enumerate(robot_joint_pick):
-        if rj in local_scale_raw:
-            local_scale_3d[i] = torch.tensor(local_scale_raw[rj], dtype=torch.float32)
-        if rj in offset_raw:
-            joint_offset[i]   = torch.tensor(offset_raw[rj],      dtype=torch.float32)
+    root_scale_val, local_scale_3d, joint_offset = _load_shape_params(
+        shape_dir, robot_joint_pick
+    )
 
     # ----------------------------------------------------------------- #
     #  Load SMPL-X frames
     # ----------------------------------------------------------------- #
     print(f"  Loading SMPL-X: {npz_file}")
-    smplx_frames, source_fps = load_smplx_frames(
-        npz_file, smplx_model_path, tgt_fps=motion_fps
+    joints, gt_root_rot, contact_mask, _ = _load_and_preprocess_npz(
+        npz_file, smplx_model_path, smpl_joint_pick,
+        parent_idx, topo_order,
+        root_scale_val, local_scale_3d, joint_offset,
+        motion_fps,
     )
-
-    total_frames = len(smplx_frames)
-    if total_frames < 10:
-        raise ValueError(f"Too few frames ({total_frames}). Need at least 10.")
-
-    contact_mask = compute_contact_mask(smplx_frames)   # (N, 2)
-
-    # Extract reference joint positions: (N, K, 3)
-    # smpl_joint_pick are PHC names, which are the keys in smplx_frames
-    joints = extract_frames_positions(smplx_frames, smpl_joint_pick)
     N = joints.shape[0]
 
-    # ----------------------------------------------------------------- #
-    #  Apply anisotropic chain scale + structural offset
-    # ----------------------------------------------------------------- #
-    root_scale = torch.tensor([root_scale_val], dtype=torch.float32)
-    with torch.no_grad():
-        joints = _chain_scale_aniso_batch(
-            joints, root_scale, local_scale_3d, joint_offset,
-            parent_idx, topo_order,
-        )   # (N, K, 3)
+    root_trans_offset = joints[:, 0, :].clone()
 
-    # Ground alignment: shift so the lowest toe point is at Z=0
-    toe_candidates = ["L_Toe", "R_Toe", "L_Ankle", "R_Ankle"]
-    toe_indices    = [smpl_joint_pick.index(j)
-                      for j in toe_candidates if j in smpl_joint_pick]
-    z_min = (joints[:, toe_indices, 2].min().item() if toe_indices
-             else joints[:, :, 2].min().item())
-    joints[..., 2] -= z_min
-
-    root_trans_offset = joints[:, 0, :].clone()   # (N, 3)
-
-    # Move reference tensors to the compute device
+    # Move to device
     joints            = joints.to(device)
     root_trans_offset = root_trans_offset.to(device)
-
-    # ----------------------------------------------------------------- #
-    #  Root heading from SMPL-X root orientation
-    # ----------------------------------------------------------------- #
-    root_quats_wxyz = extract_root_orientations(smplx_frames, root_name="Pelvis")
-    root_quats_xyzw = root_quats_wxyz[:, [1, 2, 3, 0]]
-    heading_quat_xyzw = calc_heading_quat(
-        torch.from_numpy(root_quats_xyzw).float()
-    )
-    gt_root_rot = torch.from_numpy(
-        sRot.from_quat(heading_quat_xyzw).as_rotvec()
-    ).float()
 
     # ----------------------------------------------------------------- #
     #  Optimisation
@@ -358,7 +676,7 @@ def _fit_single(
         requires_grad=True,
     )
     root_rot_new    = Variable(gt_root_rot.clone().to(device), requires_grad=True)
-    root_pos_offset = Variable(torch.zeros(1, 3,   device=device), requires_grad=True)
+    root_pos_offset = Variable(torch.zeros(1, 3, device=device), requires_grad=True)
     optimizer       = torch.optim.Adam(
         [dof_pos_new, root_rot_new, root_pos_offset], lr=motion_lr
     )
@@ -495,7 +813,11 @@ def main(cfg: DictConfig) -> None:
     if not os.path.exists(npz_file):
         raise FileNotFoundError(f"NPZ file not found: {npz_file}")
 
-    key = Path(npz_file).stem
+    try:
+        key = str(Path(npz_file).relative_to(
+            os.path.join(orig_cwd, "data", "smplx")).with_suffix(""))
+    except ValueError:
+        key = Path(npz_file).stem
     process_motion([key], {key: npz_file}, cfg, orig_cwd)
 
 

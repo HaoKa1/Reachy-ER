@@ -85,21 +85,27 @@ def main(cfg: DictConfig) -> None:
     if not bvh_files:
         raise ValueError(f"No .bvh files found in: {bvh_dir}")
 
-    robot_type = cfg.robot.humanoid_type
-    robot_cfg  = HydraConfig.get().runtime.choices.get("robot", "")
-    shape_dir  = os.path.join(orig_cwd, f"output/{robot_type}/shape")
-    motion_dir = os.path.join(orig_cwd, f"output/{robot_type}/motion")
+    robot_type  = cfg.robot.humanoid_type
+    robot_cfg   = HydraConfig.get().runtime.choices.get("robot", "")
+    data_root   = os.path.join(orig_cwd, "data")
+    motion_dir  = os.path.join(orig_cwd, "output", robot_type, "motion")
     force_shape = bool(cfg.get("force_shape", False))
     num_workers = int(cfg.get("num_workers", 10))
 
-    os.makedirs(shape_dir,  exist_ok=True)
     os.makedirs(motion_dir, exist_ok=True)
+
+    def _data_key(f):
+        try:
+            return str(Path(f).relative_to(data_root).with_suffix(""))
+        except ValueError:
+            return Path(f).stem
 
     job_args = [
         (
             f,
             robot_cfg,
-            os.path.join(shape_dir, f"{Path(f).stem}_shape.json"),
+            os.path.join(orig_cwd, "output", robot_type, "shape",
+                         f"{_data_key(f)}_shape.json"),
             motion_dir,
             force_shape,
             orig_cwd,
@@ -110,7 +116,7 @@ def main(cfg: DictConfig) -> None:
     n = len(job_args)
     w = min(num_workers, n)
     print(f"Processing {n} BVH files with {w} workers ...")
-    print(f"  shape  → {shape_dir}")
+    print(f"  shape  → output/{robot_type}/shape/<dataset>/<subdir>/")
     print(f"  motion → {motion_dir}")
 
     if w == 1:
