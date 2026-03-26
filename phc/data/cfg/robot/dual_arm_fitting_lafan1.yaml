@@ -1,0 +1,88 @@
+humanoid_type: dual_arm
+bias_offset: False
+has_self_collision: False
+has_mesh: False
+has_jt_limit: False
+has_dof_subset: True
+has_upright_start: False
+has_smpl_pd_offset: False
+remove_toe: False
+motion_sym_loss: False
+sym_loss_coef: 1
+big_ankle: False
+
+has_shape_obs: false
+has_shape_obs_disc: false
+has_shape_variation: False
+
+masterfoot: False
+freeze_toe: false
+freeze_hand: False
+box_body: True
+real_weight: True
+real_weight_porpotion_capsules: True
+real_weight_porpotion_boxes: True
+
+body_names: ['base_link', 'torso_link',
+             'left_shoulder_pitch_link', 'left_shoulder_roll_link', 'left_shoulder_yaw_link',
+             'left_elbow_pitch_link', 'left_elbow_roll_link',
+             'right_shoulder_pitch_link', 'right_shoulder_roll_link', 'right_shoulder_yaw_link',
+             'right_elbow_pitch_link', 'right_elbow_roll_link']
+
+limb_weight_group:
+  - ['torso_link', 'base_link']
+  - ['left_shoulder_pitch_link', 'left_shoulder_roll_link', 'left_shoulder_yaw_link',
+     'left_elbow_pitch_link', 'left_elbow_roll_link']
+  - ['right_shoulder_pitch_link', 'right_shoulder_roll_link', 'right_shoulder_yaw_link',
+     'right_elbow_pitch_link', 'right_elbow_roll_link']
+
+dof_names: ['left_shoulder_pitch_link', 'left_shoulder_roll_link', 'left_shoulder_yaw_link',
+            'left_elbow_pitch_link', 'left_elbow_roll_link',
+            'right_shoulder_pitch_link', 'right_shoulder_roll_link', 'right_shoulder_yaw_link',
+            'right_elbow_pitch_link', 'right_elbow_roll_link']
+
+asset:
+  assetRoot: "./"
+  assetFileName: "phc/data/assets/robot/dual_arm/dual_arm.xml"
+  urdfFileName: "phc/data/assets/robot/dual_arm/dual_arm.xml"
+
+base_link: "torso_link"
+
+extend_config:
+  - joint_name: "left_hand_link"
+    parent_name: "left_elbow_roll_link"
+    pos: [0.0, 0.0, -0.18]
+    rot: [1.0, 0.0, 0.0, 0.0]
+  - joint_name: "right_hand_link"
+    parent_name: "right_elbow_roll_link"
+    pos: [0.0, 0.0, -0.18]
+    rot: [1.0, 0.0, 0.0, 0.0]
+
+joint_matches:
+  # torso_link anchors the chain at the fixed chest reference point
+  - ["torso_link",               "Chest"]
+  # Robot left arm tracks human right arm (face-to-face mirroring)
+  - ["left_shoulder_roll_link",  "R_Shoulder"]
+  - ["left_elbow_pitch_link",    "R_Elbow"]
+  - ["left_hand_link",           "R_Hand"]
+  # Robot right arm tracks human left arm
+  - ["right_shoulder_roll_link", "L_Shoulder"]
+  - ["right_elbow_pitch_link",   "L_Elbow"]
+  - ["right_hand_link",          "L_Hand"]
+
+tpose_rotation_matrix:          # Y-up→Z-up base @ Rx(π): same as LAFAN1 convention
+  - [1,  0, 0]
+  - [0,  0, 1]
+  - [0, -1, 0]
+
+pose_modifier:
+  # LAFAN1 rest pose: all bones point in local +X (horizontal in Z-up).
+  # Spine1 rotation propagates upward through the whole spine chain (including Chest),
+  # so no separate Chest modifier is needed.
+  - Spine1: "[0, 0, -np.pi/2]"
+  # Shoulder bones in LAFAN1 point horizontally outward (+X); rotate to match robot frame.
+  - L_Shoulder: "[0, 0, np.pi]"
+  - R_Shoulder: "[0, 0, np.pi]"
+  # Elbow bones point in local +X; rotate to point along forearm direction.
+  - L_Elbow: "[0, 0, -np.pi/2]"
+  - R_Elbow: "[0, 0, -np.pi/2]"
