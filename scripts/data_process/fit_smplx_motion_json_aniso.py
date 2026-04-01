@@ -43,13 +43,21 @@ from tqdm import tqdm
 sys.path.append(os.getcwd())
 
 from phc.utils.torch_humanoid_batch import Humanoid_Batch
-from phc.utils.smplx_utils import load_smplx_arrays, _PHC_TO_BODY_IDX
+from phc.utils.smplx_utils import (load_smplx_arrays, _PHC_TO_BODY_IDX,
+                                    _SMPLX_TPOSE_TO_ROBOT_MAT)
 import phc.utils.rotation_conversions as tRot
 
 import hydra
 from hydra.utils import get_original_cwd
 from omegaconf import DictConfig
 
+
+# Pre-built torch tensor for the SMPL-X canonical (Y-up, body faces +Z) → robot (Z-up, body faces -Y)
+# coordinate change.  Applied once per joint block in fixed_base mode, AFTER the
+# per-frame root-orientation inverse rotation has been applied.
+_TPOSE_TO_ROBOT_T = torch.tensor(
+    _SMPLX_TPOSE_TO_ROBOT_MAT, dtype=torch.float32
+).T.contiguous()   # (3, 3);  joints @ _TPOSE_TO_ROBOT_T  ≡  M @ joint_col
 
 # ---------------------------------------------------------------------------
 #  Chain topology helpers  (same as BVH version)
@@ -104,7 +112,10 @@ def _chain_scale_aniso_batch(ref_joints, root_scale, local_scale_3d, offset,
     for i in topo_order:
         pi = parent_idx[i]
         if pi == -1:
-            scaled[i] = ref_joints[:, i, :] * root_scale
+            # Apply offset to root joints too (e.g. shoulder as chain root in
+            # fixed_base mode): the shape-fitting offset encodes the structural
+            # residual between the Pelvis-centred SMPL-X shoulder and robot FK.
+            scaled[i] = ref_joints[:, i, :] * root_scale + offset[i]
         else:
             bone_vec  = ref_joints[:, i, :] - ref_joints[:, pi, :]
             scaled[i] = scaled[pi] + bone_vec * local_scale_3d[i] + offset[i]
@@ -225,20 +236,29 @@ def _load_shape_params(shape_dir, robot_joint_pick):
 def _load_and_preprocess_npz(npz_file, smplx_model_path, smpl_joint_pick,
                                parent_idx, topo_order,
                                root_scale, local_scale_3d, joint_offset,
-                               motion_fps):
+                               motion_fps, fixed_base=False):
     """
-    Load one NPZ, apply chain scale + ground alignment, extract root orientation.
+    Load one NPZ and preprocess for motion fitting.
 
-    Uses load_smplx_arrays (fast path) to avoid frame-dict overhead:
-      - body model is cached across calls (no repeated disk I/O)
-      - resampling uses vectorized Slerp instead of per-frame Python loops
-      - joint positions are indexed directly from the FK output array
+    For free-base robots (fixed_base=False):
+        chain_scale + ground alignment are applied here; the returned joints are
+        already in the scaled, ground-aligned world frame ready for optimisation.
+
+    For fixed_base robots:
+        chain_scale and ground alignment are intentionally SKIPPED here.
+        The caller must apply the three-step coordinate transform
+        (center-at-Pelvis → remove global_orient → TPOSE_TO_ROBOT) and then
+        call _chain_scale_aniso_batch on the resulting robot-frame joints.
+        This ordering is required so the shape-fitting offsets (calibrated in
+        Pelvis-centred robot frame) are applied in the correct coordinate frame.
 
     Returns:
-        joints      : (N, K, 3) CPU tensor  (scaled, ground-aligned)
-        gt_root_rot : (N, 3)    CPU tensor  (axis-angle heading)
-        contact_mask: (N, 2)    ndarray
-        source_fps  : float
+        joints       : (N, K, 3) CPU tensor
+        gt_root_rot  : (N, 3)    CPU tensor  (axis-angle heading)
+        contact_mask : (N, 2)    ndarray
+        source_fps   : float
+        root_rot_full: (N, 3)    CPU tensor  (full 3-D rotvec)
+        pelvis_world : (N, 3)    CPU tensor  (Pelvis in AMASS world frame)
     """
     joints_body, root_orient_rv, source_fps = load_smplx_arrays(
         npz_file, smplx_model_path, tgt_fps=motion_fps
@@ -251,10 +271,7 @@ def _load_and_preprocess_npz(npz_file, smplx_model_path, smpl_joint_pick,
         raise ValueError(f"Too few frames ({N}). Need at least 10.")
 
     # Pre-filter: skip clips where too many frames are airborne.
-    # A frame is "airborne" if the lowest body joint is still above 0.5 m.
-    # Clips with more than 20 % such frames are likely non-locomotion (jumps,
-    # acrobatics, hand-stand, …) and are skipped.
-    min_z_per_frame  = joints_body[:, :, 2].min(axis=1)          # (N,)
+    min_z_per_frame  = joints_body[:, :, 2].min(axis=1)
     airborne_ratio   = float((min_z_per_frame > 0.5).mean())
     if airborne_ratio > 0.2:
         raise ValueError(
@@ -270,39 +287,50 @@ def _load_and_preprocess_npz(npz_file, smplx_model_path, smpl_joint_pick,
         idx = _PHC_TO_BODY_IDX.get(phc_name)
         if idx is None:
             continue
-        pos = joints_body[:, idx, :]                         # (N, 3)
+        pos = joints_body[:, idx, :]
         vel = np.sum((pos[1:] - pos[:-1]) ** 2, axis=-1)
         c   = np.zeros(N, dtype=np.float32)
         c[1:] = ((vel < vel_threshold) & (pos[1:, 2] < height_threshold)).astype(np.float32)
         c[0]  = c[1]
         contact_mask[:, col] = c
 
+    # Always extract the Pelvis world position for the caller's step-1 centering.
+    pelvis_world = torch.from_numpy(
+        joints_body[:, _PHC_TO_BODY_IDX['Pelvis'], :].copy()
+    ).float()  # (N, 3)
+
     # Extract only the joints needed by this robot
     pick_body_idx = [_PHC_TO_BODY_IDX[n] for n in smpl_joint_pick]
     joints = torch.from_numpy(joints_body[:, pick_body_idx, :])  # (N, K, 3)
 
-    root_scale_t = torch.tensor([root_scale], dtype=torch.float32)
-    with torch.no_grad():
-        joints = _chain_scale_aniso_batch(
-            joints, root_scale_t, local_scale_3d, joint_offset,
-            parent_idx, topo_order,
-        )
+    if not fixed_base:
+        # Free-base: apply chain scale and ground alignment in world frame.
+        # For fixed_base the caller handles this AFTER the coordinate transform.
+        root_scale_t = torch.tensor([root_scale], dtype=torch.float32)
+        with torch.no_grad():
+            joints = _chain_scale_aniso_batch(
+                joints, root_scale_t, local_scale_3d, joint_offset,
+                parent_idx, topo_order,
+            )
 
-    # Ground alignment
-    toe_candidates = ["L_Toe", "R_Toe", "L_Ankle", "R_Ankle"]
-    toe_indices = [smpl_joint_pick.index(j) for j in toe_candidates if j in smpl_joint_pick]
-    z_min = (joints[:, toe_indices, 2].min().item() if toe_indices
-             else joints[:, :, 2].min().item())
-    joints[..., 2] -= z_min
+        toe_candidates = ["L_Toe", "R_Toe", "L_Ankle", "R_Ankle"]
+        toe_indices = [smpl_joint_pick.index(j) for j in toe_candidates
+                       if j in smpl_joint_pick]
+        z_min = (joints[:, toe_indices, 2].min().item() if toe_indices
+                 else joints[:, :, 2].min().item())
+        joints[..., 2] -= z_min
 
-    # Root heading from root_orient rotvec (no frame dict needed)
+    # Root heading from root_orient rotvec
     root_quats_xyzw   = sRot.from_rotvec(root_orient_rv).as_quat()   # (N, 4) xyzw
     heading_quat_xyzw = calc_heading_quat(torch.from_numpy(root_quats_xyzw).float())
     gt_root_rot       = torch.from_numpy(
         sRot.from_quat(heading_quat_xyzw).as_rotvec()
     ).float()
 
-    return joints, gt_root_rot, contact_mask, source_fps
+    # Full 3-D root orientation (used by fixed_base mode)
+    root_rot_full = torch.from_numpy(root_orient_rv).float()   # (N, 3) rotvec
+
+    return joints, gt_root_rot, contact_mask, source_fps, root_rot_full, pelvis_world
 
 
 # ---------------------------------------------------------------------------
@@ -314,7 +342,15 @@ def process_motion(key_names, key_name_to_npzs, cfg, orig_cwd):
     if device.type == "cpu":
         torch.set_num_threads(min(8, os.cpu_count() or 1))
 
-    humanoid_fk               = Humanoid_Batch(cfg.robot, device)
+    from omegaconf import OmegaConf
+    robot_cfg = OmegaConf.to_container(cfg.robot, resolve=True)
+    for key in ("assetFileName", "urdfFileName"):
+        p = robot_cfg.get("asset", {}).get(key)
+        if p and not os.path.isabs(p):
+            robot_cfg["asset"][key] = os.path.join(orig_cwd, p)
+    robot_cfg = OmegaConf.create(robot_cfg)
+
+    humanoid_fk               = Humanoid_Batch(robot_cfg, device)
     num_augment_joint         = len(cfg.robot.extend_config)
     robot_joint_names_augment = humanoid_fk.body_names_augment
     robot_joint_pick          = [pair[0] for pair in cfg.robot.joint_matches]
@@ -340,6 +376,8 @@ def process_motion(key_names, key_name_to_npzs, cfg, orig_cwd):
     if not os.path.isabs(smplx_model_path):
         smplx_model_path = os.path.join(orig_cwd, smplx_model_path)
 
+    fixed_base = bool(cfg.robot.get("fixed_base", False))
+
     common_kwargs = dict(
         smplx_model_path      = smplx_model_path,
         humanoid_fk           = humanoid_fk,
@@ -357,6 +395,7 @@ def process_motion(key_names, key_name_to_npzs, cfg, orig_cwd):
         vel_weight            = vel_weight,
         motion_fps            = motion_fps,
         motion_lr             = motion_lr,
+        fixed_base            = fixed_base,
     )
 
     if batch_size <= 1:
@@ -407,6 +446,7 @@ def _fit_batch(
     fitting_iterations, device,
     robot_humanoid_type, output_base,
     vel_weight=0.005, motion_fps=50, motion_lr=0.02,
+    fixed_base=False,
 ):
     # ----------------------------------------------------------------- #
     #  Load shared shape params
@@ -418,27 +458,32 @@ def _fit_batch(
     # ----------------------------------------------------------------- #
     #  Load & preprocess each NPZ
     # ----------------------------------------------------------------- #
-    all_joints_cpu   = []   # list of (N_i, K, 3) CPU tensors
-    all_root_rot_cpu = []   # list of (N_i, 3) CPU tensors
-    all_contact      = []   # list of (N_i, 2) ndarrays
-    all_N            = []
-    valid_keys       = []
-    valid_npzs       = []
+    all_joints_cpu    = []   # list of (N_i, K, 3) CPU tensors
+    all_root_rot_cpu  = []   # list of (N_i, 3) heading rotvec CPU tensors
+    all_root_full_cpu = []   # list of (N_i, 3) full-3D rotvec CPU tensors
+    all_pelvis_cpu    = []   # list of (N_i, 3) Pelvis world position tensors
+    all_contact       = []   # list of (N_i, 2) ndarrays
+    all_N             = []
+    valid_keys        = []
+    valid_npzs        = []
 
     for data_key, npz_file in zip(data_keys, npz_files):
         print(f"  Loading SMPL-X: {npz_file}")
         try:
-            joints, gt_root_rot, contact_mask, _ = _load_and_preprocess_npz(
-                npz_file, smplx_model_path, smpl_joint_pick,
-                parent_idx, topo_order,
-                root_scale_val, local_scale_3d, joint_offset,
-                motion_fps,
-            )
+            joints, gt_root_rot, contact_mask, _, root_rot_full, pelvis_world = \
+                _load_and_preprocess_npz(
+                    npz_file, smplx_model_path, smpl_joint_pick,
+                    parent_idx, topo_order,
+                    root_scale_val, local_scale_3d, joint_offset,
+                    motion_fps, fixed_base=fixed_base,
+                )
         except Exception as e:
             print(f"  Skipping '{data_key}': {e}")
             continue
         all_joints_cpu.append(joints)
         all_root_rot_cpu.append(gt_root_rot)
+        all_root_full_cpu.append(root_rot_full)
+        all_pelvis_cpu.append(pelvis_world)
         all_contact.append(contact_mask)
         all_N.append(joints.shape[0])
         valid_keys.append(data_key)
@@ -459,6 +504,7 @@ def _fit_batch(
             fitting_iterations=fitting_iterations, device=device,
             robot_humanoid_type=robot_humanoid_type, output_base=output_base,
             vel_weight=vel_weight, motion_fps=motion_fps, motion_lr=motion_lr,
+            fixed_base=fixed_base,
         )
         return
 
@@ -473,12 +519,43 @@ def _fit_batch(
     root_rot_init  = torch.zeros(B, max_N, 3)
     mask           = torch.zeros(B, max_N,           device=device)   # 1 = valid frame
 
+    root_scale_t = torch.tensor([root_scale_val], dtype=torch.float32)
+    # Pre-compute zero-pose FK shoulder positions for fixed_base anchoring.
+    if fixed_base:
+        with torch.no_grad():
+            zero_pose = torch.zeros(1, 1, humanoid_fk.num_bodies, 3, device=device)
+            zero_root = torch.zeros(1, 1, 3, device=device)
+            fk0 = humanoid_fk.fk_batch(zero_pose, zero_root)
+            fk0_j = (fk0.global_translation_extend[0, 0]
+                     if num_augment_joint > 0
+                     else fk0.global_translation[0, 0]).cpu()  # move to CPU for jnts assignment
     for b in range(B):
         n = all_N[b]
-        joints_pad[b, :n]     = all_joints_cpu[b].to(device)
-        root_trans_pad[b, :n] = all_joints_cpu[b][:, 0, :].to(device)
-        root_rot_init[b, :n]  = all_root_rot_cpu[b]
-        mask[b, :n]           = 1.0
+        jnts = all_joints_cpu[b].clone()
+        if fixed_base:
+            # Three-step transform → robot Z-up frame (base at origin),
+            # then chain_scale in the correct Pelvis-centred robot frame.
+            jnts = jnts - all_pelvis_cpu[b][:, None, :]                             # step 1
+            root_rot_wxyz    = tRot.axis_angle_to_quaternion(all_root_full_cpu[b])
+            root_rot_inv     = tRot.quaternion_invert(root_rot_wxyz)
+            root_rot_inv_exp = root_rot_inv.unsqueeze(1).expand(-1, jnts.shape[1], -1)
+            jnts = tRot.quaternion_apply(root_rot_inv_exp, jnts)                     # step 2
+            jnts = jnts @ _TPOSE_TO_ROBOT_T                                          # step 3
+            with torch.no_grad():
+                jnts = _chain_scale_aniso_batch(
+                    jnts, root_scale_t, local_scale_3d, joint_offset,
+                    parent_idx, topo_order,
+                )
+                # Anchor root joints to FK zero-pose positions (structurally fixed).
+                for i, pi in enumerate(parent_idx):
+                    if pi == -1:
+                        jnts[:, i, :] = fk0_j[robot_joint_pick_idx[i]].clone()
+            root_trans_pad[b, :n] = 0.0   # robot base fixed at origin
+        else:
+            root_trans_pad[b, :n] = jnts[:, 0, :].to(device)
+        joints_pad[b, :n]    = jnts.to(device)
+        root_rot_init[b, :n] = all_root_rot_cpu[b]
+        mask[b, :n]          = 1.0
 
     # ----------------------------------------------------------------- #
     #  Optimisation variables
@@ -488,21 +565,28 @@ def _fit_batch(
     dof_pos_new     = Variable(
         torch.zeros(B, max_N, num_dof, 1, device=device), requires_grad=True
     )
-    root_rot_new    = Variable(root_rot_init.clone().to(device), requires_grad=True)
-    root_pos_offset = Variable(torch.zeros(B, 1, 3, device=device), requires_grad=True)
-    optimizer       = torch.optim.Adam(
-        [dof_pos_new, root_rot_new, root_pos_offset], lr=motion_lr
-    )
+    if fixed_base:
+        optimizer = torch.optim.Adam([dof_pos_new], lr=motion_lr)
+        root_rot_new    = torch.zeros(B, max_N, 3, device=device)
+        root_pos_offset = torch.zeros(B, 1, 3, device=device)
+    else:
+        root_rot_new    = Variable(root_rot_init.clone().to(device), requires_grad=True)
+        root_pos_offset = Variable(torch.zeros(B, 1, 3, device=device), requires_grad=True)
+        optimizer       = torch.optim.Adam(
+            [dof_pos_new, root_rot_new, root_pos_offset], lr=motion_lr
+        )
 
     kernel_size, sigma = 5, 0.75
     dt   = 1.0 / float(motion_fps)
     loss = torch.tensor(0.0)
 
+    _num_static = len(humanoid_fk.body_names) - 1 - len(humanoid_fk.dof_axis)
     iter_bar = tqdm(range(fitting_iterations),
                     desc=f"  fitting batch×{B}", leave=False)
     for _ in iter_bar:
         pose_aa = torch.cat([
             root_rot_new.unsqueeze(2),                               # (B, max_N, 1, 3)
+            torch.zeros(B, max_N, _num_static, 3, device=device),
             humanoid_fk.dof_axis * dof_pos_new,                     # (B, max_N, D, 3)
             torch.zeros(B, max_N, num_augment_joint, 3, device=device),
         ], dim=2)                                                    # (B, max_N, num_bodies, 3)
@@ -556,6 +640,7 @@ def _fit_batch(
     with torch.no_grad():
         pose_aa_all = torch.cat([
             root_rot_new.unsqueeze(2),
+            torch.zeros(B, max_N, _num_static, 3, device=device),
             humanoid_fk.dof_axis * dof_pos_new,
             torch.zeros(B, max_N, num_augment_joint, 3, device=device),
         ], dim=2)
@@ -567,15 +652,18 @@ def _fit_batch(
         root_trans_b    = (root_trans_pad[b, :n]
                            + root_pos_offset[b]).detach()            # (n, 3)
 
-        # Height correction
-        try:
-            combined_mesh = humanoid_fk.mesh_fk(
-                pose_aa_b[:, :1].cpu(), root_trans_b[None, :1].cpu()
-            )
-            height_diff = np.asarray(combined_mesh.vertices)[..., 2].min()
-        except Exception:
-            fk_tmp = humanoid_fk.fk_batch(pose_aa_b, root_trans_b[None,])
-            height_diff = fk_tmp.global_translation[..., 2].min().item()
+        # Height correction (skip in fixed_base: robot is already at a fixed origin)
+        if fixed_base:
+            height_diff = 0.0
+        else:
+            try:
+                combined_mesh = humanoid_fk.mesh_fk(
+                    pose_aa_b[:, :1].cpu(), root_trans_b[None, :1].cpu()
+                )
+                height_diff = np.asarray(combined_mesh.vertices)[..., 2].min()
+            except Exception:
+                fk_tmp = humanoid_fk.fk_batch(pose_aa_b, root_trans_b[None,])
+                height_diff = fk_tmp.global_translation[..., 2].min().item()
         root_trans_b = root_trans_b.clone()
         root_trans_b[..., 2] -= height_diff
 
@@ -588,9 +676,13 @@ def _fit_batch(
             global_body_pos_final, root_rot_new[b, :n].detach()
         )
 
-        joints_aligned         = all_joints_cpu[b].clone()
-        joints_aligned        += root_pos_offset[b].detach().cpu()
-        joints_aligned[..., 2] -= height_diff
+        if fixed_base:
+            # Use Pelvis-relative SMPLX joints (already stored in joints_pad)
+            joints_aligned = joints_pad[b, :n].detach().cpu()
+        else:
+            joints_aligned         = all_joints_cpu[b].clone()
+            joints_aligned        += root_pos_offset[b].detach().cpu()
+            joints_aligned[..., 2] -= height_diff
 
         # Save JSON
         if output_base is not None:
@@ -642,6 +734,7 @@ def _fit_single(
     fitting_iterations, device,
     robot_humanoid_type, output_base,
     vel_weight=0.005, motion_fps=50, motion_lr=0.02,
+    fixed_base=False,
 ):
     # ----------------------------------------------------------------- #
     #  Load shared shape params
@@ -654,15 +747,52 @@ def _fit_single(
     #  Load SMPL-X frames
     # ----------------------------------------------------------------- #
     print(f"  Loading SMPL-X: {npz_file}")
-    joints, gt_root_rot, contact_mask, _ = _load_and_preprocess_npz(
-        npz_file, smplx_model_path, smpl_joint_pick,
-        parent_idx, topo_order,
-        root_scale_val, local_scale_3d, joint_offset,
-        motion_fps,
-    )
+    joints, gt_root_rot, contact_mask, _, root_rot_full, pelvis_world = \
+        _load_and_preprocess_npz(
+            npz_file, smplx_model_path, smpl_joint_pick,
+            parent_idx, topo_order,
+            root_scale_val, local_scale_3d, joint_offset,
+            motion_fps, fixed_base=fixed_base,
+        )
     N = joints.shape[0]
 
-    root_trans_offset = joints[:, 0, :].clone()
+    if fixed_base:
+        # Three-step coordinate transform → robot Z-up frame (base at origin):
+        #  1. Subtract Pelvis world position  → joints relative to Pelvis
+        #  2. × R_global_orient⁻¹            → SMPL-X canonical Y-up local frame
+        #  3. × TPOSE_TO_ROBOT               → robot Z-up frame (-Y forward)
+        # Then apply chain_scale (shape-fitting params were calibrated in this frame).
+        joints = joints - pelvis_world[:, None, :]                               # step 1
+        root_rot_wxyz    = tRot.axis_angle_to_quaternion(root_rot_full)
+        root_rot_inv     = tRot.quaternion_invert(root_rot_wxyz)
+        root_rot_inv_exp = root_rot_inv.unsqueeze(1).expand(-1, joints.shape[1], -1)
+        joints = tRot.quaternion_apply(root_rot_inv_exp, joints)                 # step 2
+        joints = joints @ _TPOSE_TO_ROBOT_T                                      # step 3
+        root_scale_t = torch.tensor([root_scale_val], dtype=torch.float32)
+        with torch.no_grad():
+            joints = _chain_scale_aniso_batch(
+                joints, root_scale_t, local_scale_3d, joint_offset,
+                parent_idx, topo_order,
+            )
+        # Anchor root joints (shoulders) to FK zero-pose position.
+        # For a fixed_base robot the shoulder_pitch_link position is STRUCTURALLY
+        # FIXED — it does not depend on any DOF — so the ref position must be
+        # constant every frame.  Any SMPL-X shoulder drift (spine sway, shrug…)
+        # is irrelevant and would only add noise to the loss / visualisation.
+        with torch.no_grad():
+            zero_pose = torch.zeros(1, 1, humanoid_fk.num_bodies, 3, device=device)
+            zero_root = torch.zeros(1, 1, 3, device=device)
+            fk0 = humanoid_fk.fk_batch(zero_pose, zero_root)
+            fk0_j = (fk0.global_translation_extend[0, 0]
+                     if num_augment_joint > 0
+                     else fk0.global_translation[0, 0])   # (num_bodies, 3) on device
+            for i, pi in enumerate(parent_idx):
+                if pi == -1:   # root joint = shoulder
+                    fk_pos = fk0_j[robot_joint_pick_idx[i]].cpu()
+                    joints[:, i, :] = fk_pos   # joints is still on CPU here
+        root_trans_offset = torch.zeros(N, 3)   # robot base fixed at origin
+    else:
+        root_trans_offset = joints[:, 0, :].clone()
 
     # Move to device
     joints            = joints.to(device)
@@ -675,21 +805,28 @@ def _fit_single(
         torch.zeros((1, N, humanoid_fk.num_dof, 1), device=device),
         requires_grad=True,
     )
-    root_rot_new    = Variable(gt_root_rot.clone().to(device), requires_grad=True)
-    root_pos_offset = Variable(torch.zeros(1, 3, device=device), requires_grad=True)
-    optimizer       = torch.optim.Adam(
-        [dof_pos_new, root_rot_new, root_pos_offset], lr=motion_lr
-    )
+    if fixed_base:
+        optimizer       = torch.optim.Adam([dof_pos_new], lr=motion_lr)
+        root_rot_new    = torch.zeros(N, 3, device=device)
+        root_pos_offset = torch.zeros(1, 3, device=device)
+    else:
+        root_rot_new    = Variable(gt_root_rot.clone().to(device), requires_grad=True)
+        root_pos_offset = Variable(torch.zeros(1, 3, device=device), requires_grad=True)
+        optimizer       = torch.optim.Adam(
+            [dof_pos_new, root_rot_new, root_pos_offset], lr=motion_lr
+        )
 
     kernel_size, sigma = 5, 0.75
     dt   = 1.0 / float(motion_fps)
     loss = torch.tensor(0.0)
 
+    _num_static = len(humanoid_fk.body_names) - 1 - len(humanoid_fk.dof_axis)
     iter_bar = tqdm(range(fitting_iterations),
                     desc=f"  fitting {data_key}", leave=False)
     for _ in iter_bar:
         pose_aa = torch.cat([
             root_rot_new[None, :, None],
+            torch.zeros((1, N, _num_static, 3), device=device),
             humanoid_fk.dof_axis * dof_pos_new,
             torch.zeros((1, N, num_augment_joint, 3), device=device),
         ], dim=2)
@@ -729,23 +866,32 @@ def _fit_single(
     )
     pose_aa_final = torch.cat([
         root_rot_new[None, :, None],
+        torch.zeros((1, N, _num_static, 3), device=device),
         humanoid_fk.dof_axis * dof_pos_new,
         torch.zeros((1, N, num_augment_joint, 3), device=device),
     ], dim=2)
     root_trans_final = (root_trans_offset + root_pos_offset).clone()
 
-    try:
-        combined_mesh = humanoid_fk.mesh_fk(
-            pose_aa_final[:, :1].detach().cpu(), root_trans_final[None, :1].detach().cpu()
-        )
-        height_diff = np.asarray(combined_mesh.vertices)[..., 2].min()
-    except Exception:
-        height_diff = fk_return.global_translation[..., 2].min().item()
+    # Height correction (skip in fixed_base: robot is at a fixed origin)
+    if fixed_base:
+        height_diff = 0.0
+    else:
+        try:
+            combined_mesh = humanoid_fk.mesh_fk(
+                pose_aa_final[:, :1].detach().cpu(), root_trans_final[None, :1].detach().cpu()
+            )
+            height_diff = np.asarray(combined_mesh.vertices)[..., 2].min()
+        except Exception:
+            height_diff = fk_return.global_translation[..., 2].min().item()
     root_trans_final[..., 2] -= height_diff
 
-    joints_aligned         = joints.clone()
-    joints_aligned        += root_pos_offset.detach()
-    joints_aligned[..., 2] -= height_diff
+    if fixed_base:
+        # joints is already Pelvis-relative (no root_pos_offset to add)
+        joints_aligned = joints.clone()
+    else:
+        joints_aligned         = joints.clone()
+        joints_aligned        += root_pos_offset.detach()
+        joints_aligned[..., 2] -= height_diff
 
     with torch.no_grad():
         fk_final = humanoid_fk.fk_batch(pose_aa_final, root_trans_final[None, ])

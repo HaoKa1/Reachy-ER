@@ -88,9 +88,11 @@ def key_call_back(keycode):
 def main(cfg : DictConfig) -> None:
     global curr_start, num_motions, motion_id, motion_acc, time_step, dt, paused, motion_data_keys
     device = torch.device("cpu")
-    humanoid_xml = cfg.robot.asset.assetFileName
-
     orig_cwd = get_original_cwd()
+
+    humanoid_xml = cfg.robot.asset.assetFileName
+    if not os.path.isabs(humanoid_xml):
+        humanoid_xml = os.path.join(orig_cwd, humanoid_xml)
 
     motion_dir  = cfg.get("motion_dir")
     motion_name = cfg.motion_name
@@ -155,10 +157,20 @@ def main(cfg : DictConfig) -> None:
     print(f"Keys: R=rewind  Space=pause  T=next motion")
 
 
-    mj_model, injected = _load_mj_model_with_freejoint(humanoid_xml)
-    mj_data = mujoco.MjData(mj_model)
-    if injected:
-        print(f"Injected freejoint into model (nq: {mj_model.nq - 7} joints + 7 root)")
+    from omegaconf import OmegaConf
+    robot_dict  = OmegaConf.to_container(cfg.robot, resolve=True)
+    fixed_base  = bool(robot_dict.get("fixed_base", False))
+    if fixed_base:
+        mj_model = mujoco.MjModel.from_xml_path(humanoid_xml)
+        mj_data  = mujoco.MjData(mj_model)
+        mj_model.opt.gravity[:] = 0          # kinematic replay — no physics
+        print(f"fixed_base=True: base_link welded to world, gravity disabled, nq={mj_model.nq}")
+    else:
+        mj_model, injected = _load_mj_model_with_freejoint(humanoid_xml)
+        mj_data = mujoco.MjData(mj_model)
+        mj_model.opt.gravity[:] = 0          # kinematic replay — no physics
+        if injected:
+            print(f"Injected freejoint into model (nq: {mj_model.nq - 7} joints + 7 root)")
 
 
     RECORDING = False
@@ -177,9 +189,12 @@ def main(cfg : DictConfig) -> None:
             curr_motion = motion_data[curr_motion_key]
             curr_time = int(time_step/dt) % curr_motion['dof'].shape[0]
 
-            mj_data.qpos[:3] = curr_motion['root_trans_offset'][curr_time]
-            mj_data.qpos[3:7] = curr_motion['root_rot'][curr_time][[3, 0, 1, 2]]
-            mj_data.qpos[7:] = curr_motion['dof'][curr_time]
+            if fixed_base:
+                mj_data.qpos[:] = curr_motion['dof'][curr_time]
+            else:
+                mj_data.qpos[:3] = curr_motion['root_trans_offset'][curr_time]
+                mj_data.qpos[3:7] = curr_motion['root_rot'][curr_time][[3, 0, 1, 2]]
+                mj_data.qpos[7:] = curr_motion['dof'][curr_time]
 
             mujoco.mj_forward(mj_model, mj_data)
             if not paused:

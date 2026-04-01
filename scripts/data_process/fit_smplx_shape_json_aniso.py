@@ -92,7 +92,7 @@ def _chain_scale_aniso(ref_joints, root_scale, local_scale_3d, offset,
         ref_joints    : (1, K, 3) tensor
         root_scale    : scalar tensor
         local_scale_3d: (K, 3) tensor
-        offset        : (K, 3) tensor
+        offset        : (K, 3) tensor  — applied to ALL joints including roots
     Returns:
         (1, K, 3) tensor
     """
@@ -100,7 +100,9 @@ def _chain_scale_aniso(ref_joints, root_scale, local_scale_3d, offset,
     for i in topo_order:
         pi = parent_idx[i]
         if pi == -1:
-            scaled[i] = ref_joints[:, i:i+1, :] * root_scale
+            # offset[i] corrects the structural mismatch between the SMPL-X
+            # root joint (e.g. shoulder, centered at Pelvis) and robot FK root.
+            scaled[i] = ref_joints[:, i:i+1, :] * root_scale + offset[i]
         else:
             bone_vec  = ref_joints[:, i:i+1, :] - ref_joints[:, pi:pi+1, :]
             scaled[i] = scaled[pi] + bone_vec * local_scale_3d[i] + offset[i]
@@ -179,7 +181,18 @@ def main(cfg: DictConfig) -> None:
     )
     # tpose_positions: (K_smplx, 3), phc_names: ordered PHC joint name list
 
-    phc_to_idx  = {name: i for i, name in enumerate(phc_names)}
+    phc_to_idx = {name: i for i, name in enumerate(phc_names)}
+
+    # Center T-pose at Pelvis so that all joint positions are expressed
+    # relative to Pelvis (= robot base origin).  This is consistent with
+    # the motion fitting pipeline which subtracts the Pelvis translation
+    # per frame before chain-scaling.  When the Pelvis is NOT in
+    # joint_matches (e.g. fixed_base dual-arm), the chain root joints
+    # (shoulders) are expressed relative to Pelvis rather than in absolute
+    # model space, so root_scale × shoulder_pelvis_relative ≈ robot FK shoulder.
+    pelvis_phc_idx = phc_to_idx.get('Pelvis', 0)
+    tpose_positions = tpose_positions - tpose_positions[pelvis_phc_idx]
+
     smplx_idx   = [phc_to_idx[s] for s in smpl_joint_pick]
     ref_joints  = torch.from_numpy(
         tpose_positions[smplx_idx]
@@ -190,7 +203,11 @@ def main(cfg: DictConfig) -> None:
     # ----------------------------------------------------------------- #
     device        = torch.device("cpu")
     pose_aa_robot = torch.zeros(1, 1, humanoid_fk.num_bodies, 3, device=device)
-    ref_root_pos  = ref_joints[:, 0:1, :]
+
+    # For fixed_base robots the base link is always at the world origin, so
+    # the FK root position must be [0,0,0].  For free-base robots, Pelvis is
+    # also at [0,0,0] after the centering above.  Either way, use zero.
+    ref_root_pos  = torch.zeros(1, 1, 3, device=device)
     fk_return     = humanoid_fk.fk_batch(pose_aa_robot, ref_root_pos)
     fk_positions  = (fk_return.global_translation_extend
                      if len(cfg.robot.extend_config) > 0
@@ -228,7 +245,12 @@ def main(cfg: DictConfig) -> None:
         for i in topo_order:
             pi = parent_idx[i]
             if pi == -1:
-                predicted[i] = ref_joints[0, i]
+                # Root joint: initialise offset to bridge FK vs Pelvis-centered
+                # SMPL-X shoulder so the optimizer starts from the right place.
+                # scaled[i] = ref[i] * root_scale + offset[i]
+                # At root_scale=1: predicted = ref[i], so offset_init = fk - ref[i]
+                offset_init[i] = fk_target[i] - ref_joints[0, i]
+                predicted[i]   = fk_target[i]
             else:
                 bone_vec       = ref_joints[0, i] - ref_joints[0, pi]
                 pred_i         = predicted[pi] + bone_vec * scale_init[i]

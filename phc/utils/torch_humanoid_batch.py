@@ -76,7 +76,9 @@ class Humanoid_Batch:
                 self.dof_names.append(j.attrib['name'])
             self.has_freejoint = True
         else:
-            for j in tree.getroot().find("worldbody").findall('.//joint')[6:]:
+            all_joints_list = tree.getroot().find("worldbody").findall('.//joint')
+            skip = len(all_joints_list) - len(motors)
+            for j in all_joints_list[skip:]:
                 axis = self._get_joint_axis(j)
                 self.dof_axis.append([int(i) for i in axis.split(" ")])
                 self.dof_names.append(j.attrib['name'])
@@ -125,7 +127,20 @@ class Humanoid_Batch:
             node_name = xml_node.attrib.get("name")
             # parse the local translation into float list
             pos = np.fromstring(xml_node.attrib.get("pos", "0 0 0"), dtype=float, sep=" ")
-            quat = np.fromstring(xml_node.attrib.get("quat", "1 0 0 0"), dtype=float, sep=" ")
+            if "quat" in xml_node.attrib:
+                quat = np.fromstring(xml_node.attrib["quat"], dtype=float, sep=" ")
+            elif "xyaxes" in xml_node.attrib:
+                # xyaxes="x1 x2 x3  y1 y2 y3" — local X and Y axes in parent frame
+                vals = np.fromstring(xml_node.attrib["xyaxes"], dtype=float, sep=" ")
+                xax = vals[:3] / np.linalg.norm(vals[:3])
+                yax = vals[3:] / np.linalg.norm(vals[3:])
+                zax = np.cross(xax, yax)
+                zax = zax / np.linalg.norm(zax)
+                R = np.stack([xax, yax, zax], axis=1)  # columns = axes
+                quat = sRot.from_matrix(R).as_quat()   # xyzw
+                quat = np.array([quat[3], quat[0], quat[1], quat[2]])  # wxyz
+            else:
+                quat = np.array([1.0, 0.0, 0.0, 0.0])
             node_names.append(node_name)
             parent_indices.append(parent_index)
             local_translation.append(pos)

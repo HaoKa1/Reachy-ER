@@ -43,7 +43,8 @@ dof_names: ['left_shoulder_pitch_link', 'left_shoulder_roll_link', 'left_shoulde
 
 asset:
   assetRoot: "./"
-  assetFileName: "phc/data/assets/robot/dual_arm/dual_arm.xml"
-  urdfFileName: "phc/data/assets/robot/dual_arm/dual_arm.xml"
+  assetFileName: "phc/data/assets/robot/dual_arm_assembly/dual_arm_assembly.xml"
+  urdfFileName: "phc/data/assets/robot/dual_arm_assembly/dual_arm_assembly.xml"
 
-base_link: "torso_link"
+base_link: "base_link"
+fixed_base: true

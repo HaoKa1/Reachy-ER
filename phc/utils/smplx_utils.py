@@ -47,12 +47,15 @@ _SMPLX_TO_ROBOT_MAT = np.eye(3, dtype=np.float32)
 _SMPLX_TO_ROBOT_ROT = R.from_matrix(_SMPLX_TO_ROBOT_MAT)
 
 # 2. T-pose data (get_smplx_tpose_positions)
-#    Mapping from canonical SMPL-X model space (Y-up) to robot space (Z-up):
-#      robot X = model Z  (forward)
-#      robot Y = model X  (lateral)
-#      robot Z = model Y  (up)
+#    Mapping from canonical SMPL-X model space (Y-up, body faces +Z)
+#    to robot space (Z-up, robot faces -Y).
+#      robot X =  model X  (SMPL-X right arm at -X, robot right arm at -X ✓;
+#                           left/right axes are directly aligned, no flip needed)
+#      robot Y = -model Z  (SMPL-X body faces +Z → negate to get robot -Y ✓)
+#      robot Z =  model Y  (up: +Y → +Z, unchanged)
+#    det(M)=+1 — proper rotation, no reflection.
 #
-_SMPLX_TPOSE_TO_ROBOT_MAT = np.array([[0, 0, 1], [1, 0, 0], [0, 1, 0]], dtype=np.float32)
+_SMPLX_TPOSE_TO_ROBOT_MAT = np.array([[1, 0, 0], [0, 0, -1], [0, 1, 0]], dtype=np.float32)
 
 # Only the 22 body joints (excludes face / hand joints)
 _SMPLX_BODY_NUM = 22

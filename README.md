@@ -210,6 +210,9 @@ L = ||robot_FK_joints - chain_aniso(BVH)|| + 0.01*||DOF||² + vel_weight*||ΔDOF
 | `unitree_g1_fitting_nokov` | Unitree G1 | BVH | Nokov 动捕数据 |
 | `unitree_g1_fitting_lafan1` | Unitree G1 | BVH | LAFAN1 动捕数据 |
 | `unitree_g1_fitting_smplx` | Unitree G1 | SMPL-X | AMASS 等 SMPL-X 数据 |
+| `dual_arm_fitting_nokov` | Dual Arm（仅上肢）| BVH | Nokov 动捕数据 |
+| `dual_arm_fitting_lafan1` | Dual Arm（仅上肢）| BVH | LAFAN1 动捕数据 |
+| `dual_arm_fitting_smplx` | Dual Arm（仅上肢）| SMPL-X | AMASS 等 SMPL-X 数据 |
 
 其他机器人暂未做 fitting 适配。
 
@@ -548,4 +551,126 @@ BVH 流和 SMPL-X 流输出相同的 JSON schema，可直接用 `vis_q_mj_json.p
 
 ---
 
+## dual_arm 仅上肢机器人拟合
 
+### 模型特点
+
+| 属性 | 说明 |
+|------|------|
+| DOF | 10（左右各 5：shoulder_pitch / shoulder_roll / shoulder_yaw / elbow_pitch / elbow_roll）|
+| 底座 | 固定（无 freejoint，`has_upright_start: False`）|
+| 根锚点 | `torso_link` 固定在世界坐标，对应 SMPL `Chest` 关节 |
+| 虚拟末端 | `left_hand_link` / `right_hand_link`（挂在 elbow_roll 末端，偏移 `[0, 0, -0.18]`）|
+| 关节映射 | 同侧对应：机器人左臂 ↔ 人体左臂，机器人右臂 ↔ 人体右臂 |
+| 后处理 | 无落地对齐（无腿部关节）；高斯平滑 + 关节限位钳制照常执行 |
+
+---
+
+### BVH 流（LAFAN1 / Nokov）
+
+#### 单文件流水线
+
+```bash
+# LAFAN1 数据
+python scripts/fit_bvh_run.py \
+    robot=dual_arm_fitting_lafan1 \
+    bvh_file=data/lafan1/subject1/walk1_subject1.bvh
+
+# Nokov 数据
+python scripts/fit_bvh_run.py \
+    robot=dual_arm_fitting_nokov \
+    bvh_file=data/nokov/dance_martial_art/disco1-dance.bvh
+```
+
+#### 分步运行
+
+```bash
+# Step 1：形体拟合
+python scripts/data_process/fit_bvh_shape_json_aniso.py \
+    robot=dual_arm_fitting_lafan1 \
+    bvh_file=data/lafan1/subject1/walk1_subject1.bvh
+
+# Step 2：动作拟合（自动读取 Step 1 生成的 shape JSON）
+python scripts/data_process/fit_bvh_motion_json_aniso.py \
+    robot=dual_arm_fitting_lafan1 \
+    bvh_file=data/lafan1/subject1/walk1_subject1.bvh
+```
+
+输出：
+- 形体 JSON：`output/dual_arm/shape/<data_key>_shape.json`
+- 动作 JSON：`output/dual_arm/motion/<data_key>.json`
+
+#### 坐标系差异
+
+| 配置 | `tpose_rotation_matrix` | 说明 |
+|------|------------------------|------|
+| `dual_arm_fitting_lafan1` | Ry(π)·Y-up→Z-up | LAFAN1 Y-up 转 Z-up，再绕 Y 轴翻转对齐 Chest 朝向 |
+| `dual_arm_fitting_nokov` | Ry(π/2) | Nokov 已是 Z-up，仅旋转 90° 对齐 |
+
+BVH 流的 `pose_modifier` 将各关节 T-pose 方向修正到机器人挂载坐标系下，两套 BVH 格式的修正角度不同，切换时**必须使用对应的 fitting 配置**。
+
+---
+
+### SMPL-X 流
+
+```bash
+# Step 1：形体拟合（全局共享，只需运行一次）
+python scripts/data_process/fit_smplx_shape_json_aniso.py \
+    robot=dual_arm_fitting_smplx \
+    npz_file=data/smplx/ACCAD/Female1Walking_c3d/B1_-_stand_to_walk_stageii.npz
+
+# Step 2：动作拟合
+python scripts/data_process/fit_smplx_motion_json_aniso.py \
+    robot=dual_arm_fitting_smplx \
+    npz_file=data/smplx/ACCAD/Female1Walking_c3d/B1_-_stand_to_walk_stageii.npz
+
+# 或一键流水线
+python scripts/fit_smplx_run.py \
+    robot=dual_arm_fitting_smplx \
+    npz_file=data/smplx/ACCAD/Female1Walking_c3d/B1_-_stand_to_walk_stageii.npz
+```
+
+输出：
+- 形体 JSON：`output/dual_arm/shape/smplx/smplx_shape.json`（全局共享）
+- 动作 JSON：`output/dual_arm/motion/smplx/<data_key>.json`
+
+SMPL-X 流的 `pose_modifier` 额外包含 `Chest: "[np.pi/2, 0, np.pi/2]"`，用于修正 SMPL-X T-pose 胸部朝向与机器人安装坐标系的偏差；BVH 流无需此项（T-pose 方向已通过 `tpose_rotation_matrix` 处理）。
+
+---
+
+### 批量流水线
+
+```bash
+# BVH 批量（LAFAN1）
+python scripts/fit_bvh_batch.py \
+    robot=dual_arm_fitting_lafan1 \
+    bvh_dir=data/lafan1/subject1/
+
+# SMPL-X 批量（GPU 合并优化）
+python scripts/fit_smplx_batch.py \
+    robot=dual_arm_fitting_smplx \
+    npz_dir=data/smplx/ACCAD/
+```
+
+---
+
+### 可视化
+
+```bash
+# MuJoCo 可视化（单文件）
+python scripts/vis/vis_q_mj_json.py \
+    robot=dual_arm_fitting_nokov \
+    motion_name=output/dual_arm/motion/nokov/dance_martial_art/disco1-dance
+
+# 目录模式（T 键切换）
+python scripts/vis/vis_q_mj_json.py \
+    robot=dual_arm_fitting_nokov \
+    motion_dir=output/dual_arm/motion/nokov/
+
+# 形体拟合骨骼对比（matplotlib）
+python scripts/vis/vis_shape.py \
+    robot=dual_arm_fitting_lafan1 \
+    bvh_file=data/lafan1/subject1/walk1_subject1.bvh
+```
+
+---

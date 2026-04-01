@@ -93,11 +93,13 @@ def _chain_scale_aniso(bvh_joints, root_scale, local_scale_3d, offset,
                        parent_idx, topo_order):
     """Anisotropic chain-based scaling with per-joint additive offset.
 
-    Root joints : scaled_pos = bvh_pos * root_scale  (no offset)
-    Other joints: scaled_pos = parent_scaled + bone_vec * local_scale_3d[i] + offset[i]
+    Root joints : scaled_pos = bvh_pos  (anchor matches FK root; no absolute scaling)
+    Other joints: scaled_pos = parent_scaled + bone_vec * root_scale * local_scale_3d[i] + offset[i]
 
-    Root joints use only root_scale so that trajectory scaling in motion
-    fitting is not polluted by a constant additive offset.
+    root_scale acts as a global bone-vector scale (overall skeleton size), while
+    local_scale_3d[i] captures per-bone anisotropic corrections.  The root joint's
+    absolute position is NOT multiplied by root_scale so it stays aligned with the
+    robot FK root (which is placed at bvh_joints[root] via bvh_root_pos).
 
     Args:
         bvh_joints    : (1, K, 3)
@@ -113,10 +115,11 @@ def _chain_scale_aniso(bvh_joints, root_scale, local_scale_3d, offset,
     for i in topo_order:
         pi = parent_idx[i]
         if pi == -1:
-            scaled[i] = bvh_joints[:, i:i+1, :] * root_scale
+            # Anchor at the unscaled BVH root — exactly where FK places the robot root.
+            scaled[i] = bvh_joints[:, i:i+1, :]
         else:
             bone_vec = bvh_joints[:, i:i+1, :] - bvh_joints[:, pi:pi+1, :]
-            scaled[i] = scaled[pi] + bone_vec * local_scale_3d[i] + offset[i]
+            scaled[i] = scaled[pi] + bone_vec * root_scale * local_scale_3d[i] + offset[i]
     return torch.cat(scaled, dim=1)  # (1, K, 3)
 
 
@@ -156,7 +159,14 @@ def main(cfg: DictConfig) -> None:
     # ----------------------------------------------------------------- #
     #  1. Robot FK model
     # ----------------------------------------------------------------- #
-    humanoid_fk = Humanoid_Batch(cfg.robot)
+    from omegaconf import OmegaConf
+    robot_cfg = OmegaConf.to_container(cfg.robot, resolve=True)
+    for key in ("assetFileName", "urdfFileName"):
+        p = robot_cfg.get("asset", {}).get(key)
+        if p and not os.path.isabs(p):
+            robot_cfg["asset"][key] = os.path.join(orig_cwd, p)
+    robot_cfg = OmegaConf.create(robot_cfg)
+    humanoid_fk = Humanoid_Batch(robot_cfg)
     robot_joint_names_augment = humanoid_fk.body_names_augment
 
     robot_joint_pick     = [pair[0] for pair in cfg.robot.joint_matches]

@@ -1,0 +1,180 @@
+<mujoco model="dual_arm_assembly">
+  <compiler angle="radian" meshdir="meshes" autolimits="true"/>
+
+  <statistic center="0 0.1 0.7" extent="0.6"/>
+  <visual>
+    <headlight diffuse="0.6 0.6 0.6" ambient="0.3 0.3 0.3" specular="0.9 0.9 0.9"/>
+    <rgba haze="0.15 0.25 0.35 1"/>
+    <global azimuth="180" elevation="-15"/>
+  </visual>
+
+  <asset>
+    <texture type="skybox" builtin="gradient" rgb1="0.3 0.5 0.7" rgb2="0.0 0.0 0.0" width="512" height="3072"/>
+    <texture type="2d" name="groundplane" builtin="checker" mark="edge"
+             rgb1="0.2 0.3 0.4" rgb2="0.1 0.2 0.3" markrgb="0.8 0.8 0.8" width="300" height="300"/>
+    <material name="groundplane" texture="groundplane" texuniform="true" texrepeat="5 5" reflectance="0.2"/>
+    <mesh name="base_link"  file="base_link.STL"/>
+    <mesh name="l1"  file="l1.STL"/>   <!-- left_shoulder_pitch_link  -->
+    <mesh name="l2"  file="l2.STL"/>   <!-- left_shoulder_roll_link   -->
+    <mesh name="l3"  file="l3.STL"/>   <!-- left_shoulder_yaw_link    -->
+    <mesh name="l4"  file="l4.STL"/>   <!-- left_elbow_pitch_link     -->
+    <mesh name="l5"  file="l5.STL"/>   <!-- left_elbow_roll_link      -->
+    <mesh name="l6"  file="l6.STL"/>   <!-- right_shoulder_pitch_link -->
+    <mesh name="l7"  file="l7.STL"/>   <!-- right_shoulder_roll_link  -->
+    <mesh name="l8"  file="l8.STL"/>   <!-- right_shoulder_yaw_link   -->
+    <mesh name="l9"  file="l9.STL"/>   <!-- right_elbow_pitch_link    -->
+    <mesh name="l10" file="l10.STL"/>  <!-- right_elbow_roll_link     -->
+  </asset>
+
+  <default>
+    <default class="dual_arm_assembly">
+      <geom type="mesh"/>
+      <joint damping="0.5" armature="0.05"/>
+      <default class="visual">
+        <geom contype="0" conaffinity="0" group="2" rgba="0.79 0.82 0.93 1"/>
+      </default>
+    </default>
+  </default>
+
+  <actuator>
+    <position name="left_shoulder_pitch"  joint="left_shoulder_pitch"/>
+    <position name="left_shoulder_roll"   joint="left_shoulder_roll"/>
+    <position name="left_shoulder_yaw"    joint="left_shoulder_yaw"/>
+    <position name="left_elbow_pitch"     joint="left_elbow_pitch"/>
+    <position name="left_elbow_roll"      joint="left_elbow_roll"/>
+    <position name="right_shoulder_pitch" joint="right_shoulder_pitch"/>
+    <position name="right_shoulder_roll"  joint="right_shoulder_roll"/>
+    <position name="right_shoulder_yaw"   joint="right_shoulder_yaw"/>
+    <position name="right_elbow_pitch"    joint="right_elbow_pitch"/>
+    <position name="right_elbow_roll"     joint="right_elbow_roll"/>
+  </actuator>
+
+  <worldbody>
+    <light pos="0 -2 3" dir="0 1 -1" directional="true" diffuse="0.6 0.6 0.6" specular="0.3 0.3 0.3"/>
+    <light pos="0  2 3" dir="0 -1 -1" directional="true" diffuse="0.4 0.4 0.4" specular="0.1 0.1 0.1"/>
+    <geom name="floor" size="0 0 0.05" type="plane" material="groundplane"/>
+
+    <!-- base_link: fixed to world -->
+    <body name="base_link" pos="0 0 0" childclass="dual_arm_assembly">
+      <inertial pos="-1.28e-6 0.00610 0.36940" mass="1.49976"
+        diaginertia="0.013573 0.014386 0.002661"/>
+      <geom class="visual" mesh="base_link"/>
+
+      <!-- torso_link: virtual chest reference for retargeting, no joint/inertia -->
+      <body name="torso_link" pos="0 -0.0005 0.639"/>
+
+      <!-- =====================================================================
+           LEFT ARM  l1→l2→l3→l4→l5
+           Body xyaxes derived from URDF rpy → R=Rz(y)·Ry(p)·Rx(r), cols→xyaxes
+           Joint axes from GMR reference URDF (authoritative)
+           ===================================================================== -->
+
+      <!-- l1: rpy=(π,0,π) → R=[[-1,0,0],[0,1,0],[0,0,-1]] → xyaxes="-1 0 0  0 1 0" -->
+      <body name="left_shoulder_pitch_link"
+            pos="-0.121400 -0.000500  0.639000"
+            xyaxes="-1 0 0  0 1 0">
+        <joint name="left_shoulder_pitch" type="hinge" axis="1 0 0" range="-1.57 3.14"/>
+        <inertial pos="0.01504  0.000481 -0.003089" mass="0.04438"
+          diaginertia="2.829e-5 1.698e-5 2.829e-5"/>
+        <geom class="visual" mesh="l1"/>
+
+        <!-- l2: rpy=(0,0,-π/2) → R=[[0,1,0],[-1,0,0],[0,0,1]] → xyaxes="0 -1 0  1 0 0" -->
+        <body name="left_shoulder_roll_link"
+              pos="0.039800  0.024000  0.000000"
+              xyaxes="0 -1 0  1 0 0">
+          <joint name="left_shoulder_roll" type="hinge" axis="-1 0 0" range="0 3.14"/>
+          <inertial pos="0.02382  0.000180  0.11340" mass="0.10200"
+            diaginertia="1.927e-5 2.049e-5 1.699e-5"/>
+          <geom class="visual" mesh="l2"/>
+
+          <!-- l3: rpy=(π/2,-π/2,0) → R=[[0,-1,0],[0,0,-1],[1,0,0]] → xyaxes="0 0 1  -1 0 0" -->
+          <body name="left_shoulder_yaw_link"
+                pos="0.024000  0.000000  0.055275"
+                xyaxes="0 0 1  -1 0 0">
+            <joint name="left_shoulder_yaw" type="hinge" axis="1 0 0" range="-1.57 1.57"/>
+            <inertial pos="0.11067  0.000323 -9.306e-5" mass="0.20614"
+              diaginertia="1.395e-4 6.391e-4 6.759e-4"/>
+            <geom class="visual" mesh="l3"/>
+
+            <!-- l4: rpy=(0,-π/2,0) → R=[[0,0,-1],[0,1,0],[1,0,0]] → xyaxes="0 0 1  0 1 0" -->
+            <body name="left_elbow_pitch_link"
+                  pos="0.227475  0.000000 -0.020800"
+                  xyaxes="0 0 1  0 1 0">
+              <joint name="left_elbow_pitch" type="hinge" axis="-1 0 0" range="0 2.2"/>
+              <inertial pos="0.02080  0.006936 -0.05855" mass="0.11298"
+                diaginertia="1.494e-4 1.512e-4 8.730e-5"/>
+              <geom class="visual" mesh="l4"/>
+
+              <!-- l5: rpy=(π,-π/2,0) → R=[[0,0,1],[0,-1,0],[1,0,0]] → xyaxes="0 0 1  0 -1 0"
+                   Joint axis=-1 0 0 per GMR URDF → world axis=-Z (user confirmed correct) -->
+              <body name="left_elbow_roll_link"
+                    pos="0.020800  0.000000 -0.096800"
+                    xyaxes="0 0 1  0 -1 0">
+                <joint name="left_elbow_roll" type="hinge" axis="-1 0 0" range="-1.57 1.57"/>
+                <inertial pos="-0.10068 -0.000731  0.000257" mass="0.10878"
+                  diaginertia="5.893e-5 1.563e-4 1.689e-4"/>
+                <geom class="visual" mesh="l5"/>
+              </body>
+            </body>
+          </body>
+        </body>
+      </body>
+
+      <!-- =====================================================================
+           RIGHT ARM  l6→l7→l8→l9→l10
+           ===================================================================== -->
+
+      <!-- l6: rpy=(0,0,0) → identity → xyaxes="1 0 0  0 1 0" -->
+      <body name="right_shoulder_pitch_link"
+            pos="0.121400 -0.000500  0.639000"
+            xyaxes="1 0 0  0 1 0">
+        <joint name="right_shoulder_pitch" type="hinge" axis="-1 0 0" range="-1.57 3.14"/>
+        <inertial pos="0.01503  0.000485  0.003086" mass="0.04439"
+          diaginertia="2.829e-5 1.698e-5 2.829e-5"/>
+        <geom class="visual" mesh="l6"/>
+
+        <!-- l7: rpy=(π,0,-π/2) → R=[[0,-1,0],[-1,0,0],[0,0,-1]] → xyaxes="0 -1 0  -1 0 0" -->
+        <body name="right_shoulder_roll_link"
+              pos="0.039800  0.024000  0.000000"
+              xyaxes="0 -1 0  -1 0 0">
+          <joint name="right_shoulder_roll" type="hinge" axis="1 0 0" range="0 3.14"/>
+          <inertial pos="0.02372 -7.69e-7  0.02350" mass="0.06527"
+            diaginertia="1.337e-5 1.466e-5 1.460e-5"/>
+          <geom class="visual" mesh="l7"/>
+
+          <!-- l8: rpy=(π/2,-π/2,0) → same as l3 → xyaxes="0 0 1  -1 0 0" -->
+          <body name="right_shoulder_yaw_link"
+                pos="0.024000  0.000000  0.055275"
+                xyaxes="0 0 1  -1 0 0">
+            <joint name="right_shoulder_yaw" type="hinge" axis="-1 0 0" range="-1.57 1.57"/>
+            <inertial pos="0.11067  0.000322  9.238e-5" mass="0.20615"
+              diaginertia="1.395e-4 6.390e-4 6.759e-4"/>
+            <geom class="visual" mesh="l8"/>
+
+            <!-- l9: rpy=(0,π/2,0) → R=[[0,0,1],[0,1,0],[-1,0,0]] → xyaxes="0 0 -1  0 1 0" -->
+            <body name="right_elbow_pitch_link"
+                  pos="0.227475  0.000000  0.020800"
+                  xyaxes="0 0 -1  0 1 0">
+              <joint name="right_elbow_pitch" type="hinge" axis="1 0 0" range="0 2.2"/>
+              <inertial pos="0.02080  0.006929  0.05856" mass="0.11296"
+                diaginertia="1.494e-4 1.512e-4 8.727e-5"/>
+              <geom class="visual" mesh="l9"/>
+
+              <!-- l10: rpy=(0,π/2,0) → same as l9 → xyaxes="0 0 -1  0 1 0"
+                   Joint axis=1 0 0 per GMR URDF -->
+              <body name="right_elbow_roll_link"
+                    pos="0.020800  0.000000  0.096800"
+                    xyaxes="0 0 -1  0 1 0">
+                <joint name="right_elbow_roll" type="hinge" axis="1 0 0" range="-1.57 1.57"/>
+                <inertial pos="-0.10066 -0.000733 -0.000262" mass="0.10880"
+                  diaginertia="5.892e-5 1.563e-4 1.689e-4"/>
+                <geom class="visual" mesh="l10"/>
+              </body>
+            </body>
+          </body>
+        </body>
+      </body>
+
+    </body>
+  </worldbody>
+</mujoco>

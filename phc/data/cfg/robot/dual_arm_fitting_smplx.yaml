@@ -43,33 +43,35 @@ dof_names: ['left_shoulder_pitch_link', 'left_shoulder_roll_link', 'left_shoulde
 
 asset:
   assetRoot: "./"
-  assetFileName: "phc/data/assets/robot/dual_arm/dual_arm.xml"
-  urdfFileName: "phc/data/assets/robot/dual_arm/dual_arm.xml"
+  assetFileName: "phc/data/assets/robot/dual_arm_assembly/dual_arm_assembly.xml"
+  urdfFileName: "phc/data/assets/robot/dual_arm_assembly/dual_arm_assembly.xml"
 
-base_link: "torso_link"
+base_link: "base_link"
+fixed_base: true          # base_link固定不动，只拟合手臂关节角度
 
 extend_config:
   - joint_name: "left_hand_link"
     parent_name: "left_elbow_roll_link"
-    pos: [0.0, 0.0, -0.18]
+    pos: [-0.18, 0.0, 0.0]
     rot: [1.0, 0.0, 0.0, 0.0]
   - joint_name: "right_hand_link"
     parent_name: "right_elbow_roll_link"
-    pos: [0.0, 0.0, -0.18]
+    pos: [-0.18, 0.0, 0.0]
     rot: [1.0, 0.0, 0.0, 0.0]
 
 joint_matches:
-  - ["torso_link",              "Chest"]
-  - ["left_shoulder_roll_link", "R_Shoulder"]
-  - ["left_elbow_pitch_link",   "R_Elbow"]
-  - ["left_hand_link",          "R_Hand"]
-  - ["right_shoulder_roll_link","L_Shoulder"]
-  - ["right_elbow_pitch_link",  "L_Elbow"]
-  - ["right_hand_link",         "L_Hand"]
+  # 锚点改为左右肩 pitch 关节（j6 / j1），去掉 base_link/Pelvis：
+  # fixed_base 时两者均在原点，该约束提供零梯度，改用肩关节作为链条起点更有效。
+  - ["left_shoulder_pitch_link",  "L_Shoulder"]   # j6 — 左臂链条起点锚点
+  - ["left_elbow_pitch_link",     "L_Elbow"]
+  - ["left_hand_link",            "L_Hand"]
+  - ["right_shoulder_pitch_link", "R_Shoulder"]   # j1 — 右臂链条起点锚点
+  - ["right_elbow_pitch_link",    "R_Elbow"]
+  - ["right_hand_link",           "R_Hand"]
 
 pose_modifier:
-  - Chest: "[np.pi/2, 0, np.pi/2]"
-  - R_Shoulder: "[0, 0, -np.pi/2]"
-  - L_Shoulder: "[0, 0, np.pi/2]"
-  - R_Elbow: "[0, -np.pi/2, 0]"
-  - L_Elbow: "[0, np.pi/2, 0]"
+  # - Chest: "[np.pi/2, 0, np.pi/2]"
+  - R_Shoulder: "[0, 0, np.pi/2]"
+  - L_Shoulder: "[0, 0, -np.pi/2]"
+  # - R_Elbow: "[0, -np.pi/2, 0]"
+  # - L_Elbow: "[0, np.pi/2, 0]"

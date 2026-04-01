@@ -61,14 +61,14 @@ extend_config:
 joint_matches:
   # torso_link anchors the chain at the fixed chest reference point
   - ["torso_link",               "Chest"]
-  # Robot left arm tracks human right arm (face-to-face mirroring)
-  - ["left_shoulder_roll_link",  "R_Shoulder"]
-  - ["left_elbow_pitch_link",    "R_Elbow"]
-  - ["left_hand_link",           "R_Hand"]
-  # Robot right arm tracks human left arm
-  - ["right_shoulder_roll_link", "L_Shoulder"]
-  - ["right_elbow_pitch_link",   "L_Elbow"]
-  - ["right_hand_link",          "L_Hand"]
+  # Robot left arm tracks human left arm
+  - ["left_shoulder_roll_link",  "L_Shoulder"]
+  - ["left_elbow_pitch_link",    "L_Elbow"]
+  - ["left_hand_link",           "L_Hand"]
+  # Robot right arm tracks human right arm
+  - ["right_shoulder_roll_link", "R_Shoulder"]
+  - ["right_elbow_pitch_link",   "R_Elbow"]
+  - ["right_hand_link",          "R_Hand"]
 
 tpose_rotation_matrix:          # Y-up→Z-up base @ Rx(π): same as LAFAN1 convention
   - [1,  0, 0]

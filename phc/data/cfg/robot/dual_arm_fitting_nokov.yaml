@@ -43,8 +43,8 @@ dof_names: ['left_shoulder_pitch_link', 'left_shoulder_roll_link', 'left_shoulde
 
 asset:
   assetRoot: "./"
-  assetFileName: "phc/data/assets/robot/dual_arm/dual_arm.xml"
-  urdfFileName: "phc/data/assets/robot/dual_arm/dual_arm.xml"
+  assetFileName: "phc/data/assets/robot/dual_arm_assembly/dual_arm_assembly.xml"
+  urdfFileName: "phc/data/assets/robot/dual_arm_assembly/dual_arm_assembly.xml"
 
 base_link: "torso_link"
 
@@ -60,26 +60,26 @@ extend_config:
 
 joint_matches:
   # torso_link anchors the chain at the fixed chest reference point
-  - ["torso_link",               "Chest"]
-  # Robot left arm tracks human right arm (face-to-face mirroring)
-  - ["left_shoulder_roll_link",  "R_Shoulder"]
-  - ["left_elbow_pitch_link",    "R_Elbow"]
-  - ["left_hand_link",           "R_Hand"]
-  # Robot right arm tracks human left arm
-  - ["right_shoulder_roll_link", "L_Shoulder"]
-  - ["right_elbow_pitch_link",   "L_Elbow"]
-  - ["right_hand_link",          "L_Hand"]
+  - ["torso_link",               "Pelvis"]
+  # Robot left arm tracks human left arm
+  - ["left_shoulder_roll_link",  "L_Shoulder"]
+  - ["left_elbow_pitch_link",    "L_Elbow"]
+  - ["left_hand_link",           "L_Hand"]
+  # Robot right arm tracks human right arm
+  - ["right_shoulder_roll_link", "R_Shoulder"]
+  - ["right_elbow_pitch_link",   "R_Elbow"]
+  - ["right_hand_link",          "R_Hand"]
 
-tpose_rotation_matrix:          # Nokov coordinate system: Ry(π/2)
-  - [0, 0, 1]
-  - [1, 0, 0]
-  - [0, 1, 0]
+# tpose_rotation_matrix:          # Nokov coordinate system: Ry(π/2)
+#   - [0, 0, 1]
+#   - [1, 0, 0]
+#   - [0, 1, 0]
 
-pose_modifier:
-  # Nokov BVH already captures motion in a Z-up frame; minimal spine correction needed.
-  # Shoulders: align rest-pose arm direction to robot mounting frame.
-  - L_Shoulder: "[0, 0, -np.pi/2]"
-  - R_Shoulder: "[0, 0, np.pi/2]"
-  # Elbows: align forearm direction.
-  - L_Elbow: "[0, -np.pi/2, 0]"
-  - R_Elbow: "[0, np.pi/2, 0]"
+# pose_modifier:
+#   Nokov BVH already captures motion in a Z-up frame; minimal spine correction needed.
+#   Shoulders: align rest-pose arm direction to robot mounting frame.
+  # - L_Shoulder: "[0, 0, -np.pi]"
+  # - R_Shoulder: "[0, 0, np.pi]"
+#   Elbows: align forearm direction.
+#   - L_Elbow: "[0, -np.pi/2, 0]"
+#   - R_Elbow: "[0, np.pi/2, 0]"

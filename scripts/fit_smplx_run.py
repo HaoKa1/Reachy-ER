@@ -1,7 +1,7 @@
 """
 One-stop pipeline for a single SMPL-X NPZ file:
-    Step 1  Shape fitting   -> output/{robot_type}/shape/{npz_stem}_shape.json
-    Step 2  Motion fitting  -> output/{robot_type}/motion/{npz_stem}.json
+    Step 1  Shape fitting   -> output/{robot_type}/shape/smplx/smplx_shape.json
+    Step 2  Motion fitting  -> output/{robot_type}/motion/smplx/{key}.json
     Step 3  Visualization   (skipped when vis=false)
 
 This is the SMPL-X counterpart of fit_run_vis.py.
@@ -10,17 +10,20 @@ Motion fitting optimises robot DOF angles to match scaled SMPL-X joint positions
 
 Usage:
     python scripts/fit_smplx_run.py \\
-        robot=unitree_g1_fitting_smplx \\
+        robot=dual_arm_fitting_smplx \\
         npz_file=data/smplx/subject01_walk.npz
 
-Optional overrides:
-    smplx_model_path=<path>   # directory with SMPL-X body model files
-                              # default: phc/data/assets/body_models/smplx
+Optional overrides (forwarded verbatim to the corresponding sub-script):
+    smplx_model_path=<path>   # default: phc/data/assets/body_models/smplx
     force_shape=true          # re-run shape fitting even if JSON already exists
-    robot_vis=unitree_g1      # override vis robot config (default: strip _fitting_smplx)
-    vis=false                 # skip visualization
-    fitting_iterations=500    # motion fitting Adam steps
-    motion_fps=50             # target frame rate
+    robot_vis=<cfg>           # vis robot config (default: strip _fitting_smplx)
+    vis=true                  # show MuJoCo visualisation after motion fitting
+    train_iterations=3000     # shape fitting Adam steps  (config default: 3000)
+    fitting_iterations=500    # motion fitting Adam steps (config default: 500)
+    motion_fps=50             # target frame rate         (config default: 50)
+    motion_lr=0.02            # motion fitting LR         (config default: 0.02)
+    vel_weight=0.005          # velocity penalty weight   (config default: 0.005)
+    batch_size=32             # files per GPU batch       (config default: 32)
 """
 
 import os
@@ -82,7 +85,14 @@ def main(cfg: DictConfig) -> None:
 
     force_shape = bool(cfg.get("force_shape", False))
     do_vis      = bool(cfg.vis)
-    vis_flag    = "true" if do_vis else "false"
+
+    # ── Parameters forwarded to sub-scripts ───────────────────────────────
+    train_iterations = cfg.train_iterations          # shape fitting
+    fitting_iterations = cfg.fitting_iterations      # motion fitting
+    motion_fps  = cfg.get("motion_fps",  50)
+    motion_lr   = cfg.get("motion_lr",   0.02)
+    vel_weight  = cfg.get("vel_weight",  0.005)
+    batch_size  = int(cfg.get("batch_size", 32))
 
     SEP = "=" * 64
 
@@ -107,7 +117,8 @@ def main(cfg: DictConfig) -> None:
             f"npz_file={npz_file}",
             f"smplx_model_path={smplx_model_path}",
             f"output={shape_json}",
-            f"vis={vis_flag}",
+            f"train_iterations={train_iterations}",
+            "vis=false",                             # never block pipeline mid-step
         ])
     else:
         skip_step("Step 1 / 3 — Shape fitting",
@@ -126,6 +137,11 @@ def main(cfg: DictConfig) -> None:
         f"npz_file={npz_file}",
         f"smplx_model_path={smplx_model_path}",
         f"output={motion_dir}",
+        f"fitting_iterations={fitting_iterations}",
+        f"motion_fps={motion_fps}",
+        f"motion_lr={motion_lr}",
+        f"vel_weight={vel_weight}",
+        f"batch_size={batch_size}",
         "vis=false",
     ])
 

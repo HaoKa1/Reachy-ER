@@ -5,8 +5,8 @@ Requires a per-BVH shape JSON produced by fit_bvh_shape_json_aniso.py:
   output/{robot_type}/shape/{bvh_stem}_shape.json
 
 Reference joint positions are computed each frame via _chain_scale_aniso_batch:
-  scaled_root  = bvh_pos * root_scale            (no offset on root)
-  scaled_child = scaled_parent + (bvh_child - bvh_parent) * scale_3d[i] + offset[i]
+  scaled_root  = bvh_pos                         (anchor; FK root placed here too)
+  scaled_child = scaled_parent + (bvh_child - bvh_parent) * root_scale * scale_3d[i] + offset[i]
 
 Robot DOF angles, root rotation and root position offset are then optimised
 (Adam, 500 iterations) to minimise L1 distance between FK joints and the
@@ -98,8 +98,12 @@ def _chain_scale_aniso_batch(bvh_joints, root_scale, local_scale_3d, offset,
                               parent_idx, topo_order):
     """Batched anisotropic chain scaling + per-joint offset.
 
-    Root joints : scaled_pos = bvh_pos * root_scale  (no offset)
-    Other joints: scaled_pos = parent_scaled + bone_vec * local_scale_3d[i] + offset[i]
+    Root joints : scaled_pos = bvh_pos  (unscaled; FK root is also placed at bvh_pos)
+    Other joints: scaled_pos = parent_scaled + bone_vec * root_scale * local_scale_3d[i] + offset[i]
+
+    root_scale is a global bone-vector scale (overall skeleton size); it does NOT
+    multiply the root's absolute world position because the FK root is placed at the
+    unscaled BVH root position.
 
     Args:
         bvh_joints    : (N, K, 3) — all frames
@@ -116,10 +120,10 @@ def _chain_scale_aniso_batch(bvh_joints, root_scale, local_scale_3d, offset,
     for i in topo_order:
         pi = parent_idx[i]
         if pi == -1:
-            scaled[i] = bvh_joints[:, i, :] * root_scale               # (N, 3)
+            scaled[i] = bvh_joints[:, i, :]                             # (N, 3) — anchor, no scaling
         else:
             bone_vec = bvh_joints[:, i, :] - bvh_joints[:, pi, :]      # (N, 3)
-            scaled[i] = scaled[pi] + bone_vec * local_scale_3d[i] + offset[i]
+            scaled[i] = scaled[pi] + bone_vec * root_scale * local_scale_3d[i] + offset[i]
     return torch.stack(scaled, dim=1)   # (N, K, 3)
 
 
@@ -282,7 +286,17 @@ def process_motion(key_names, key_name_to_bvhs, cfg, orig_cwd):
     if device.type == "cpu":
         torch.set_num_threads(min(8, os.cpu_count() or 1))
 
-    humanoid_fk = Humanoid_Batch(cfg.robot, device)
+    # Hydra changes cwd to its output directory; resolve asset paths to absolute
+    # so Humanoid_Batch always reads from the project root, not the output dir.
+    from omegaconf import OmegaConf
+    robot_cfg = OmegaConf.to_container(cfg.robot, resolve=True)
+    for key in ("assetFileName", "urdfFileName"):
+        p = robot_cfg.get("asset", {}).get(key)
+        if p and not os.path.isabs(p):
+            robot_cfg["asset"][key] = os.path.join(orig_cwd, p)
+    robot_cfg = OmegaConf.create(robot_cfg)
+
+    humanoid_fk = Humanoid_Batch(robot_cfg, device)
     num_augment_joint = len(cfg.robot.extend_config)
     robot_joint_names_augment = humanoid_fk.body_names_augment
     robot_joint_pick     = [pair[0] for pair in cfg.robot.joint_matches]
@@ -454,7 +468,11 @@ def _fit_single(
             else joints[:, :, 2].min().item()
     joints[..., 2] -= z_min
 
-    root_trans_offset = joints[:, 0, :].clone()   # (N, 3)
+    # Place FK root at BVH root position so the position loss is computed in the
+    # same coordinate frame.  For fixed-base robots the root translation is NOT
+    # optimised (requires_grad=False), so the robot stays anchored at its BVH
+    # chest position throughout fitting — only DOF angles are updated.
+    root_trans_offset = joints[:, 0, :].clone()   # (N, 3), same for both robot types
 
     # Move reference tensors to the compute device
     joints            = joints.to(device)
@@ -462,33 +480,43 @@ def _fit_single(
     bvh_world_rot     = bvh_world_rot.to(device)
 
     # ----------------------------------------------------------------- #
-    #  Root heading from BVH
+    #  Root heading from BVH  (only meaningful for floating-base robots)
     # ----------------------------------------------------------------- #
-    root_name_bvh = mapping.get("Pelvis", "Hips")
-    root_quats_wxyz = extract_bvh_root_orientations(bvh_frames, root_name_bvh)
-    root_quats_xyzw = root_quats_wxyz[:, [1, 2, 3, 0]]
-    heading_quat_xyzw = calc_heading_quat(torch.from_numpy(root_quats_xyzw).float())
-    gt_root_rot = torch.from_numpy(
-        sRot.from_quat(heading_quat_xyzw).as_rotvec()
-    ).float()
+    if humanoid_fk.has_freejoint:
+        root_name_bvh = mapping.get("Pelvis", "Hips")
+        root_quats_wxyz = extract_bvh_root_orientations(bvh_frames, root_name_bvh)
+        root_quats_xyzw = root_quats_wxyz[:, [1, 2, 3, 0]]
+        heading_quat_xyzw = calc_heading_quat(torch.from_numpy(root_quats_xyzw).float())
+        gt_root_rot = torch.from_numpy(
+            sRot.from_quat(heading_quat_xyzw).as_rotvec()
+        ).float()
+    else:
+        gt_root_rot = torch.zeros(N, 3)
 
     # ----------------------------------------------------------------- #
     #  Optimisation
     # ----------------------------------------------------------------- #
     dof_pos_new     = Variable(torch.zeros((1, N, humanoid_fk.num_dof, 1), device=device),
                                requires_grad=True)
-    root_rot_new    = Variable(gt_root_rot.clone().to(device), requires_grad=True)
-    root_pos_offset = Variable(torch.zeros(1, 3, device=device), requires_grad=True)
-    optimizer = torch.optim.Adam([dof_pos_new, root_rot_new, root_pos_offset], lr=motion_lr)
+    root_rot_new    = Variable(gt_root_rot.clone().to(device), requires_grad=False)
+    root_pos_offset = Variable(torch.zeros(1, 3, device=device), requires_grad=False)
+    if humanoid_fk.has_freejoint:
+        root_rot_new.requires_grad_(True)
+        root_pos_offset.requires_grad_(True)
+        optimizer = torch.optim.Adam([dof_pos_new, root_rot_new, root_pos_offset], lr=motion_lr)
+    else:
+        optimizer = torch.optim.Adam([dof_pos_new], lr=motion_lr)
 
     kernel_size, sigma = 5, 0.75
     dt = 1.0 / float(motion_fps)
     loss = torch.tensor(0.0)
 
+    num_static_bodies = len(humanoid_fk.body_names) - 1 - len(humanoid_fk.dof_axis)
     iter_bar = tqdm(range(fitting_iterations), desc=f"  fitting {data_key}", leave=False)
     for iteration in iter_bar:
         pose_aa = torch.cat([
             root_rot_new[None, :, None],
+            torch.zeros((1, N, num_static_bodies, 3), device=device),
             humanoid_fk.dof_axis * dof_pos_new,
             torch.zeros((1, N, num_augment_joint, 3), device=device),
         ], dim=2)
@@ -580,6 +608,7 @@ def _fit_single(
     )
     pose_aa_final = torch.cat([
         root_rot_new[None, :, None],
+        torch.zeros((1, N, num_static_bodies, 3), device=device),
         humanoid_fk.dof_axis * dof_pos_new,
         torch.zeros((1, N, num_augment_joint, 3), device=device),
     ], dim=2)
